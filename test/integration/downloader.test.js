@@ -274,6 +274,87 @@ describe('logging in', () => {
     assert.ok(saved.cookies.every(cookie => cookie.value !== 'deleted'));
   });
 
+  browserTest('a login form answered with an error status fails the run and names the status', async () => {
+    writeCredentials();
+    site.state.loginStatus = 429;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login form returned HTTP 429/);
+    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
+  });
+
+  browserTest('a login form answered with 200 rather than a redirect fails the run', async () => {
+    writeCredentials();
+    site.state.loginStatus = 200;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login form returned HTTP 200/);
+  });
+
+  browserTest('a login page answered with an error fails the run and names the status', async () => {
+    writeCredentials();
+    site.state.loginPageStatus = 503;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login page returned HTTP 503/);
+    assert.equal(site.state.loginAttempts, 0);
+  });
+
+  // The form follows the redirect back to the login page, which shows no error, so the browser
+  // cannot tell this from a login still in progress.
+  browserTest('a login the site accepts without creating a session fails the run', async () => {
+    writeCredentials();
+    site.state.acceptWithoutSession = true;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login did not complete within 15000ms/);
+    assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
+    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
+  });
+
+  // The form follows the login redirect to /plus, so the check is the second request for it.
+  browserTest('a new session the site reports as logged out fails the run and is not saved', async () => {
+    writeCredentials();
+    let checks = 0;
+    site.state.expireSessionsWhen = (route, state) => route === 'GET /plus' && state.logins > 0 && ++checks === 2;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /the session it created is not authenticated/);
+    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
+  });
+
+  browserTest('a new session that cannot be verified because of a server error is kept, with a warning', async () => {
+    writeCredentials();
+    // The form follows the login redirect to /plus, so the check is the second request for it.
+    site.state.onLogin = (state) => state.failingPages.set('/plus', 2);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /Could not verify the new session: .*HTTP 500/);
+    assert.equal(site.state.logins, 1);
+    assertCompleteOutput(run.output);
+  });
+
+  browserTest('a session path in a directory that does not exist is created', async () => {
+    writeCredentials();
+
+    const run = await runDownloader({ session: inWorkDir('config/twp/session.json') });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.ok(fs.existsSync(inWorkDir('config/twp/session.json')));
+  });
+
   test('a run with neither a session nor credentials fails without prompting', async () => {
     const run = await runDownloader();
 

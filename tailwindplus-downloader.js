@@ -775,15 +775,20 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Opens the HTTP client, carrying the saved session's cookies when there is one.
+   * Opens the HTTP client, carrying the given session's cookies, or else the saved session's when
+   * there is one.
    *
    * Replacing the client is the only way to give it a new session, since its cookie jar cannot be
    * written to directly, so a fresh login opens another one.  The previous client is retired
    * rather than disposed: a worker may still be mid-request on it, and disposing would abort that.
+   *
+   * @param {Object} [storageState] - Session to open with, in Playwright's `storageState` format
    */
-  async _openRequestContext() {
+  async _openRequestContext(storageState) {
     const contextOptions = {};
-    if (fs.existsSync(this.session)) {
+    if (storageState) {
+      contextOptions.storageState = storageState;
+    } else if (fs.existsSync(this.session)) {
       contextOptions.storageState = this.session;
       this.logger.debug('Loading saved session');
     }
@@ -895,10 +900,11 @@ class TailwindPlusDownloader {
     // closed again as soon as the session has been captured.
     await this._launchBrowser();
 
+    let storageState;
     try {
       while (true) {
         // Reload the login page in the loop to clear any incorrect credentials errors
-        await this.mainPage.goto(CONFIG.urls.login);
+        await this._loadLoginPage();
 
         const result = await this._resilientLogin({
           page: this.mainPage,
@@ -926,21 +932,61 @@ class TailwindPlusDownloader {
       }
 
       this.logger.debug('Login successful');
-
-      // Written to a file rather than kept in memory: it is the same path a later run reads, and
-      // it is what the HTTP client is reopened from below.
-      await this.context.storageState({ path: this.session });
-      this.logger.debug(`Session saved to ${this.session}`);
+      storageState = await this.context.storageState();
     } finally {
       await this._closeBrowser();
     }
 
-    // The cookies just written are not in the current client's jar, so open one that has them.
-    await this._openRequestContext();
+    // The new session's cookies are not in the current client's jar, so open one that has them.
+    await this._openRequestContext(storageState);
+    await this._verifyNewSession();
+
+    // Saved only once verified, so a session the site did not authenticate is not reused.
+    fs.mkdirSync(path.dirname(this.session), { recursive: true });
+    fs.writeFileSync(this.session, JSON.stringify(storageState, null, 2));
+    this.logger.debug(`Session saved to ${this.session}`);
 
     // Only save if credentials came from user input (never when silently re-authenticating)
     if (offerSave && credentials.source === 'prompt') {
       await this._trySaveCredentials(credentials);
+    }
+  }
+
+  /**
+   * Loads the login form.
+   *
+   * @throws {DownloaderError} When the page cannot be loaded or is answered with an error
+   */
+  async _loadLoginPage() {
+    let response;
+    try {
+      response = await this.mainPage.goto(CONFIG.urls.login);
+    } catch (error) {
+      throw new DownloaderError(`Login page could not be loaded: ${error.message.split('\n')[0]}`);
+    }
+
+    if (!response.ok()) {
+      throw new DownloaderError(`Login page returned HTTP ${response.status()}`);
+    }
+  }
+
+  /**
+   * Checks that the session a login created is authenticated.  A session that cannot be checked,
+   * because the site answers with an error, is kept: the login itself succeeded.
+   *
+   * @throws {DownloaderError} When the site reports the new session as logged out
+   */
+  async _verifyNewSession() {
+    let valid;
+    try {
+      valid = await this._validateSession();
+    } catch (error) {
+      this.logger.warn(`Could not verify the new session: ${error.message}`);
+      return;
+    }
+
+    if (!valid) {
+      throw new DownloaderError('Login was accepted, but the session it created is not authenticated');
     }
   }
 
@@ -972,6 +1018,7 @@ class TailwindPlusDownloader {
    *     This is a bug in the Tailwind page -- form elements should be `disabled` until stable to accept input.
    * - Invalid credentials will be retried after re-prompting, handling user-typo, password change, etc.
    * - Successful login with redirect
+   * - The form answered with anything but a redirect (fatal error)
    * Uses Promise.race() to handle whichever condition occurs first
    *
    * @param {Object} params - Login parameters
@@ -982,10 +1029,12 @@ class TailwindPlusDownloader {
    * @param {string} [params.formSelector='form'] - CSS selector for login form
    * @param {number} [params.timeout=15000] - Timeout in milliseconds for login attempt
    * @returns {Promise<string>} Login result: 'success', 'bad_credentials', etc.
-   * @throws {Error} When login process fails after timeout
+   * @throws {DownloaderError} When the form is missing or refused, or the login does not complete
+   *   within the timeout
    */
   async _resilientLogin({ page, email, password, successUrl, formSelector = 'form', timeout = 15000 }) {
     const startTime = Date.now();
+    const loginPath = new URL(CONFIG.urls.login).pathname;
     const emailInput = page.getByRole('textbox', { name: 'Email' });
     const passwordInput = page.getByRole('textbox', { name: 'Password' });
     const submitButton = page.getByRole('button', { name: 'Sign in to account' });
@@ -1005,7 +1054,17 @@ class TailwindPlusDownloader {
         .waitFor({ state: 'visible', timeout: 5000 })
         .then(() => 'bad_credentials');
 
-      // Outcome 3: Native form validation fails, or form isn't present, or context is destroyed.
+      // Outcome 3: The site answers the form with something other than a redirect.  It redirects
+      // whether it accepts the credentials or not, so anything else is a refusal of the login itself.
+      const refusedPromise = page.waitForResponse(
+        response => response.request().method() === 'POST' && new URL(response.url()).pathname === loginPath,
+        { timeout: 5000 }
+      ).then(response => {
+        const redirected = response.status() >= 300 && response.status() < 400;
+        return redirected ? new Promise(() => {}) : { refusedWith: response.status() };
+      });
+
+      // Outcome 4: Native form validation fails, or form isn't present, or context is destroyed.
       const validationFailedPromise = page.evaluate((selector) => {
         return new Promise((resolve) => {
           const form = document.querySelector(selector);
@@ -1033,13 +1092,18 @@ class TailwindPlusDownloader {
       const winner = await Promise.race([
         navigationPromise,
         validationFailedPromise,
-        badCredentialsPromise
+        badCredentialsPromise,
+        refusedPromise
       ]).catch(error => {
         if (error.name === 'TimeoutError') return 'timeout';
         throw error;
       });
 
       // --- Handle the winner of the race ---
+
+      if (winner?.refusedWith) {
+        throw new DownloaderError(`Login form returned HTTP ${winner.refusedWith}`);
+      }
 
       if (winner === 'form_not_found') {
         throw new DownloaderError(`Login failed: Could not find the form element using the selector: "${formSelector}".`);
@@ -1064,7 +1128,7 @@ class TailwindPlusDownloader {
       this.logger.warn(`Login attempt ended in ambiguous state ('${winner}'). Retrying...`);
       await page.waitForTimeout(250);
     }
-    throw new Error(`Login failed to complete within the ${timeout}ms timeout.`);
+    throw new DownloaderError(`Login did not complete within ${timeout}ms`);
   }
 
   _tryLoadCredentials(path) {
