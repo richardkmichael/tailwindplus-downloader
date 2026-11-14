@@ -23,8 +23,10 @@ It describes the site, not the downloader, so it stays accurate as the downloade
 
 ## Unit Tests
 
-Cover the pure logic — entity decoding, page-data parsing, format selection, sorting, and the diff
-tool's comparison logic.  No network, and they finish in under a second, so reach for these first:
+Cover the pure logic — entity decoding, page-data parsing, format selection, sorting, cookie
+handling, the session file, the HTTP client against a loopback server, and the diff tool's
+comparison logic.  No network beyond loopback, and they finish in about a second, so reach for these
+first:
 
 ```bash
 npm run test:unit    # unit tests only

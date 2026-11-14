@@ -392,8 +392,8 @@ shellcheck test/smoke-test.sh
 
 ### Testing
 
-Unit tests cover the pure logic -- entity decoding, page-data parsing, format selection and
-sorting -- and need no network.
+Unit tests cover the pure logic -- entity decoding, page-data parsing, format selection, sorting,
+cookie handling and the session file -- and need no network.
 
 ```bash
 npm run test:unit
