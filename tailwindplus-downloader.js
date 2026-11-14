@@ -443,6 +443,22 @@ function readSessionFile(sessionPath) {
 }
 
 /**
+ * Writes a session file in Playwright's `storageState` format, creating a missing directory.
+ *
+ * @param {string} sessionPath - Session file path
+ * @param {Object} storageState - Session to save
+ * @throws {DownloaderError} When the file cannot be written
+ */
+function writeSessionFile(sessionPath, storageState) {
+  try {
+    fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+    fs.writeFileSync(sessionPath, JSON.stringify(storageState, null, 2));
+  } catch (error) {
+    throw new DownloaderError(`Could not save the session to ${sessionPath}: ${error.message}`);
+  }
+}
+
+/**
  * Sends a request through the given HTTP client.  A request that gets no response at all, such as
  * one refused or timed out, is reported as a DownloaderError naming the URL; Playwright's own error
  * carries a call log that is no use to the reader.
@@ -1020,10 +1036,14 @@ class TailwindPlusDownloader {
     await this._openRequestContext(storageState);
     await this._verifyNewSession();
 
-    // Saved only once verified, so a session the site did not authenticate is not reused.
-    fs.mkdirSync(path.dirname(this.session), { recursive: true });
-    fs.writeFileSync(this.session, JSON.stringify(storageState, null, 2));
-    this.logger.debug(`Session saved to ${this.session}`);
+    // Saved only once verified, so a session the site did not authenticate is not reused.  The run
+    // has the session in memory, so one that cannot be saved costs only a login next time.
+    try {
+      writeSessionFile(this.session, storageState);
+      this.logger.debug(`Session saved to ${this.session}`);
+    } catch (error) {
+      this.logger.warn(`${error.message}.  The next run will log in again.`);
+    }
 
     // Only save if credentials came from user input (never when silently re-authenticating)
     if (offerSave && credentials.source === 'prompt') {

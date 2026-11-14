@@ -355,6 +355,17 @@ describe('logging in', () => {
     assert.ok(fs.existsSync(inWorkDir('config/twp/session.json')));
   });
 
+  browserTest('a session that cannot be saved does not fail the run', async () => {
+    writeCredentials();
+    fs.mkdirSync(inWorkDir('session.json'));
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /Could not save the session to .*The next run will log in again\./s);
+    assertCompleteOutput(run.output);
+  });
+
   test('a run with neither a session nor credentials fails without prompting', async () => {
     const run = await runDownloader();
 
