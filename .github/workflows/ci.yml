@@ -3,10 +3,8 @@
 # The smoke suite drives the live TailwindPlus site, which requires an account.  No
 # credentials are stored in this repository, so every test that downloads skips
 # itself here and the suite covers argument handling, the abort paths and the diff
-# tool.  Unit tests run in full.
-#
-# Nothing that runs without credentials reaches the login form, which is the only
-# part of a run that needs a browser, so none is installed.
+# tool.  Unit tests run in full, and so do the integration tests, which run whole
+# downloads, logins included, against a local stand-in for the site.
 #
 # Because each run costs real requests against a third-party site, runs are
 # limited to pull requests and pushes to the default branch, superseded runs are
@@ -56,8 +54,10 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # Only the login form needs a browser, and none of the tests that run without credentials
-      # reach it, so the postinstall browser download is skipped entirely.
       - run: npm ci --ignore-scripts
+
+      # The integration tests that log in drive a browser through the login form, and are skipped
+      # without one.
+      - run: npx playwright install --with-deps chromium
 
       - run: npm test

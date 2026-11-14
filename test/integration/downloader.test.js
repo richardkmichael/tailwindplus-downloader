@@ -1,0 +1,446 @@
+// Integration tests: whole downloader runs against a local stand-in for the site (fake-site.js, beside this file).
+//
+// These cover what the smoke suite can only cover with a real account: logging in, restoring and
+// replacing a session, re-authenticating mid-run, and how failed requests end a run.  They need
+// no network beyond loopback and no credentials.
+//
+// Logging in drives Chromium through the login form, so a test that logs in is skipped where
+// Chromium is not installed.  Tests that start from a saved session run everywhere.
+
+import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { chromium } from 'playwright';
+
+import { startFakeSite } from './fake-site.js';
+
+const BROWSER_SKIP = fs.existsSync(chromium.executablePath()) ? false : 'Chromium is not installed';
+
+/**
+ * A test that logs in, and so needs Chromium.
+ */
+function browserTest(name, fn) {
+  test(name, { skip: BROWSER_SKIP }, fn);
+}
+
+const DOWNLOADER = fileURLToPath(new URL('../../tailwindplus-downloader.js', import.meta.url));
+
+// Formats a full run downloads: 3 frameworks x 2 versions x 3 modes.  eCommerce pages carry no
+// mode, so they are downloaded once per framework and version.
+const ALL_FORMATS = 18;
+const FRAMEWORK_VERSIONS = 6;
+
+let site;
+let workDir;
+
+before(async () => {
+  site = await startFakeSite();
+});
+
+after(async () => {
+  await site.close();
+});
+
+beforeEach(() => {
+  workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'twp-integration-'));
+  site.reset();
+});
+
+// The work directory holds session files, so it is not left behind.
+afterEach(() => {
+  fs.rmSync(workDir, { recursive: true, force: true });
+});
+
+/**
+ * A session expiry that fires once: on the first request to `route` once the site has taken
+ * `formatChanges` format changes, which places it in a known pass.
+ */
+function expireOnce(route, formatChanges) {
+  let fired = false;
+  return (requestRoute, state) => {
+    if (fired || requestRoute !== route || state.formatChanges < formatChanges) {
+      return false;
+    }
+    fired = true;
+    return true;
+  };
+}
+
+const FEATURE_SECTIONS = 'GET /plus/ui-blocks/marketing/sections/feature-sections';
+
+function inWorkDir(name) {
+  return path.join(workDir, name);
+}
+
+function writeCredentials(password = site.state.account.password) {
+  fs.writeFileSync(inWorkDir('credentials.json'), JSON.stringify({ email: site.state.account.email, password }));
+}
+
+/**
+ * Writes a session file in the shape Playwright's storageState wrote, from cookie name/values.
+ */
+function writeSession(cookies) {
+  const records = Object.entries(cookies).map(([name, value]) => ({
+    name,
+    value,
+    domain: '127.0.0.1',
+    path: '/',
+    expires: Math.floor(Date.now() / 1000) + 3600,
+    httpOnly: true,
+    secure: true,
+    sameSite: 'Lax'
+  }));
+  fs.writeFileSync(inWorkDir('session.json'), JSON.stringify({ cookies: records, origins: [] }));
+}
+
+/**
+ * Runs the downloader against the fake site, non-interactively, and collects what it produced.
+ * Each option is passed once: yargs collects a repeated option into an array.
+ */
+function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, onSpawn = null } = {}) {
+  const args = [
+    DOWNLOADER,
+    `--output=${inWorkDir('output.json')}`,
+    `--session=${session}`,
+    `--credentials=${inWorkDir('credentials.json')}`,
+    '--log',
+    '--debug',
+    `--workers=${workers}`,
+    '--retries=2'
+  ];
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd: workDir,
+      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    onSpawn?.(child);
+
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stdout.resume();
+    child.stdin.end();
+
+    child.on('error', reject);
+    child.on('close', (exitCode, signal) => {
+      const read = (name) => (fs.existsSync(inWorkDir(name)) ? fs.readFileSync(inWorkDir(name), 'utf8') : null);
+      const outputText = read('output.json');
+      resolve({
+        exitCode,
+        signal,
+        stderr,
+        log: read('output.log') ?? '',
+        output: outputText ? JSON.parse(outputText) : null
+      });
+    });
+  });
+}
+
+function snippetCounts(output) {
+  const counts = {};
+  for (const [product, categories] of Object.entries(output.tailwindplus)) {
+    for (const subcategories of Object.values(categories)) {
+      for (const components of Object.values(subcategories)) {
+        for (const [name, component] of Object.entries(components)) {
+          counts[`${product}/${name}`] = component.snippets.length;
+        }
+      }
+    }
+  }
+  return counts;
+}
+
+function assertCompleteOutput(output) {
+  assert.equal(output.component_count, 4);
+  assert.deepEqual(snippetCounts(output), {
+    'Marketing/Simple centered': ALL_FORMATS,
+    'Marketing/Split with image': ALL_FORMATS,
+    'Marketing/With icon grid': ALL_FORMATS,
+    'Ecommerce/Simple': FRAMEWORK_VERSIONS
+  });
+}
+
+describe('logging in', () => {
+  browserTest('a run with credentials and no session logs in, saves the session and downloads every format', async () => {
+    writeCredentials();
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 1);
+    assertCompleteOutput(run.output);
+
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    const names = saved.cookies.map(cookie => cookie.name);
+    assert.ok(names.includes('tailwind_plus_session'));
+    assert.ok(names.includes('XSRF-TOKEN'));
+    assert.deepEqual(saved.origins, []);
+  });
+
+  browserTest('the account format is restored when the run ends', async () => {
+    writeCredentials();
+    site.state.format = 'vue-v3-dark';
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.format, 'vue-v3-dark');
+  });
+
+  browserTest('the password never appears in the log', async () => {
+    writeCredentials();
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.ok(!run.log.includes(site.state.account.password));
+  });
+
+  browserTest('bad credentials fail a non-interactive run without saving a session', async () => {
+    writeCredentials('wrong password');
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login failed: bad credentials/);
+    assert.equal(site.state.logins, 0);
+    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
+    assert.equal(run.output, null);
+  });
+
+  browserTest('the session a login saves is used by the next run, which does not log in', async () => {
+    writeCredentials();
+    const first = await runDownloader();
+    assert.equal(first.exitCode, 0, first.log);
+    fs.rmSync(inWorkDir('output.json'));
+    fs.rmSync(inWorkDir('credentials.json'));
+
+    const second = await runDownloader();
+
+    assert.equal(second.exitCode, 0, second.log);
+    assert.equal(site.state.loginAttempts, 1);
+    assertCompleteOutput(second.output);
+  });
+
+  browserTest('the login asks the site to remember the session, as its own form does', async () => {
+    writeCredentials();
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    assert.ok(saved.cookies.some(cookie => cookie.name.startsWith('remember_web_')));
+  });
+
+  browserTest('the old session\'s cookie the site deletes at login is not saved', async () => {
+    writeCredentials();
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    // XSRF-TOKEN, the session, its random-name cookie and the remember cookie: nothing else.
+    assert.equal(saved.cookies.length, 4);
+    assert.ok(saved.cookies.every(cookie => cookie.value !== 'deleted'));
+  });
+
+  test('a run with neither a session nor credentials fails without prompting', async () => {
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /No credentials found/);
+    assert.equal(site.state.loginAttempts, 0);
+  });
+});
+
+describe('restoring a session', () => {
+  test('a saved session in the Playwright storageState format is used without logging in', async () => {
+    writeSession(site.state.createLoggedInSession());
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.loginAttempts, 0);
+    assertCompleteOutput(run.output);
+  });
+
+  browserTest('a session the site no longer recognises is replaced by a fresh login', async () => {
+    writeCredentials();
+    writeSession({ tailwind_plus_session: 'ended', 'XSRF-TOKEN': 'stale' });
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 1);
+  });
+
+  browserTest('expired cookies in a saved session are not sent', async () => {
+    writeCredentials();
+    const cookies = site.state.createLoggedInSession();
+    const records = Object.entries(cookies).map(([name, value]) => ({
+      name, value, domain: '127.0.0.1', path: '/', expires: 1, httpOnly: true, secure: true, sameSite: 'Lax'
+    }));
+    fs.writeFileSync(inWorkDir('session.json'), JSON.stringify({ cookies: records, origins: [] }));
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 1);
+  });
+});
+
+describe('re-authenticating mid-run', () => {
+  browserTest('a session that ends mid-run is restored by a single login shared by every worker', async () => {
+    writeCredentials();
+    site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 2);
+    assert.match(run.log, /Re-authentication succeeded/);
+    assertCompleteOutput(run.output);
+  });
+
+  // The first pass fetches three pages with three workers, so component page requests 3 to 5 (after
+  // the format probe and its check) are in flight together.
+  browserTest('workers that find the session ended at the same time share one login', async () => {
+    writeCredentials();
+    site.state.concurrentExpiry = { fromArrival: 3, requests: 3, lateMs: 0 };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 2);
+    assertCompleteOutput(run.output);
+  });
+
+  browserTest('a response on the ended session that arrives after the re-login does not cause another', async () => {
+    writeCredentials();
+    site.state.concurrentExpiry = { fromArrival: 3, requests: 3, lateMs: 400 };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 2);
+    assertCompleteOutput(run.output);
+  });
+
+  browserTest('credentials that stop working mid-run abort it, without retrying pages or writing output', async () => {
+    writeCredentials();
+    site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);
+    site.state.onSessionsExpired = (state) => {
+      state.account.password = 'changed elsewhere';
+    };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Re-authentication failed/);
+    assert.doesNotMatch(run.log, /Retrying|could not be downloaded/);
+    assert.equal(run.output, null);
+  });
+
+  browserTest('the session a mid-run re-login creates is saved for the next run', async () => {
+    writeCredentials();
+    site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    const sessionId = saved.cookies.find(cookie => cookie.name === 'tailwind_plus_session').value;
+    assert.ok(site.state.sessions.get(sessionId)?.user, 'the saved session is live and logged in');
+  });
+
+  browserTest('a session that keeps ending is given up on after the re-authentication limit', async () => {
+    writeCredentials();
+    site.state.expireSessionsWhen = (route) => route === FEATURE_SECTIONS;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /after 3 re-auth attempt\(s\)/);
+    assert.ok(site.state.logins <= 6, `logged in ${site.state.logins} times`);
+  });
+});
+
+describe('format changes', () => {
+  browserTest('a format change that fails mid-run still restores the starting format', async () => {
+    writeCredentials();
+    site.state.format = 'vue-v3-dark';
+    site.state.failingFormatChanges.add(3);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.equal(site.state.format, 'vue-v3-dark');
+  });
+
+  browserTest('an interrupted run writes no output, restores the starting format and exits 130', async () => {
+    writeCredentials();
+    site.state.format = 'html-v3-light';
+    let child = null;
+    site.state.onFormatChange = (state) => {
+      if (state.formatChanges === 2) {
+        child.kill('SIGINT');
+      }
+    };
+
+    const run = await runDownloader({ onSpawn: spawned => { child = spawned; } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.equal(run.output, null);
+    assert.equal(site.state.format, 'html-v3-light');
+  });
+
+  browserTest('a format change the site rejects fails the run and names the status', async () => {
+    writeCredentials();
+    site.state.formatStatus = 419;
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Failed to set format\. request rejected with HTTP 419/);
+  });
+});
+
+describe('failed pages', () => {
+  browserTest('a discovery page that fails ends the run, naming the status', async () => {
+    writeCredentials();
+    site.state.failingPages.set('/plus/ui-blocks', Infinity);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks failed with HTTP 500/);
+  });
+
+  browserTest('a page that fails transiently is retried and the run completes', async () => {
+    writeCredentials();
+    site.state.failingPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 2);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assertCompleteOutput(run.output);
+  });
+
+  browserTest('a page that never succeeds makes the run exit non-zero, naming the page', async () => {
+    writeCredentials();
+    site.state.failingPages.set('/plus/ui-blocks/marketing/sections/feature-sections', Infinity);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /page\(s\) could not be downloaded/);
+    assert.match(run.log, /feature-sections/);
+    assert.ok(run.output, 'the partial output is still written');
+  });
+});

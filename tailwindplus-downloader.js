@@ -386,7 +386,9 @@ async function putSnippetLanguage(requestContext, data) {
 }
 
 function createConfig() {
-  const base = 'https://tailwindcss.com';
+  // The override exists for the integration tests, which run the downloader against a local
+  // stand-in for the site.
+  const base = process.env.TAILWINDPLUS_BASE_URL || 'https://tailwindcss.com';
 
   // Generate timestamp for both output filenames and JSON content
   const version = new Date().toISOString().slice(0, 19).replace(/:/g, '').replace('T', '-');
