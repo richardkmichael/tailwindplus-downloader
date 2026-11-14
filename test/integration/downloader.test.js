@@ -299,6 +299,18 @@ describe('logging in', () => {
 });
 
 describe('restoring a session', () => {
+  test('a session check answered with a server error fails the run without logging in', async () => {
+    writeSession(site.state.createLoggedInSession());
+    writeCredentials();
+    site.state.failingPages.set('/plus', Infinity);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus failed with HTTP 500/);
+    assert.equal(site.state.loginAttempts, 0);
+  });
+
   test('a saved session in the Playwright storageState format is used without logging in', async () => {
     writeSession(site.state.createLoggedInSession());
 

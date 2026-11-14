@@ -854,17 +854,21 @@ class TailwindPlusDownloader {
    * session is `invalid`, and credentials will be prompted for again.
    *
    * @returns {Promise<boolean>} True if session is valid (user is logged in)
-   * @throws {DownloaderError} When the site does not respond
+   * @throws {DownloaderError} When the site does not respond, or answers with an error
    */
   async _validateSession() {
     this.logger.debug('Validating session');
 
     const response = await sendRequest(this.requestContext, 'get', CONFIG.urls.plus);
 
-    // An expired session redirects to the login page, which carries no authenticated user.
-    const pageData = response.url().includes('/login')
-      ? null
-      : parseDataPageFromHtml(await response.text());
+    // An expired session redirects to the login page, which carries no authenticated user.  Any
+    // other error says nothing about the session, and logging in would not get past it.
+    const loginRedirect = response.url().includes('/login');
+    if (!loginRedirect && !response.ok()) {
+      throw new DownloaderError(`Request to ${CONFIG.urls.plus} failed with HTTP ${response.status()}`);
+    }
+
+    const pageData = loginRedirect ? null : parseDataPageFromHtml(await response.text());
 
     const isAuthenticated = Boolean(pageData?.props?.auth?.user);
     this.logger.debug(`Session validation result: ${isAuthenticated ? 'valid' : 'invalid'}`);
