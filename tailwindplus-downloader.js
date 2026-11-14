@@ -1379,7 +1379,7 @@ class TailwindPlusDownloader {
     this.logger.debug(`Setting format: ${targetFormat}`);
 
     try {
-      await putSnippetLanguage(this.requestContext, { snippet_lang: targetFormat.toString() });
+      await this._putFormat(targetFormat);
 
       // Verify it persisted server-side rather than trusting the response: a fresh GET must
       // render every component in the target format.
@@ -1390,6 +1390,37 @@ class TailwindPlusDownloader {
       this.logger.debug(`Set format: ${targetFormat}`);
     } catch (error) {
       throw new DownloaderError(`Failed to set format. ${error.message}`);
+    }
+  }
+
+  /**
+   * Sends the format change, re-authenticating when the session has ended.
+   *
+   * A request without a live session is redirected to the login page, whether or not it carries
+   * the XSRF header, and the redirect is not an error status.  Taken at face value it would read as
+   * success, and the check that follows would then fail on the unchanged format.
+   *
+   * @param {Format} targetFormat - Target format
+   * @throws {SessionError} When re-authentication cannot restore a valid session
+   * @throws {DownloaderError} When the request is rejected
+   */
+  async _putFormat(targetFormat) {
+    for (let sessionAttempt = 0; ; sessionAttempt++) {
+      const observedGeneration = this.sessionGeneration;
+      const response = await putSnippetLanguage(this.requestContext, { snippet_lang: targetFormat.toString() });
+
+      const location = response.headers()['location'];
+      const sessionEnded = response.status() >= 300 && response.status() < 400 && location &&
+        new URL(location, CONFIG.urls.language).pathname === new URL(CONFIG.urls.login).pathname;
+      if (!sessionEnded) {
+        return;
+      }
+
+      if (sessionAttempt >= CONFIG.reauthAttempts) {
+        throw new SessionError(`Session still invalid for the format change after ${sessionAttempt} re-auth attempt(s)`);
+      }
+      this.logger.warn(`Session expired setting format ${targetFormat}; re-authenticating (attempt ${sessionAttempt + 1}/${CONFIG.reauthAttempts})`);
+      await this._reauthenticate(observedGeneration);
     }
   }
 

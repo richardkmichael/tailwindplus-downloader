@@ -71,6 +71,10 @@ Its value is the `XSRF-TOKEN` cookie, URL-decoded.
 `snippet_lang` sets all three axes at once.  There is no need to change framework, version and mode
 separately.
 
+A request without a logged-in session is not rejected with an error status.  It is answered with a
+302 to `/plus/login`, whether or not it carries the XSRF header, so a client that only checks for a
+4xx reads an ended session as a successful change.
+
 ### A format change applies to the whole account
 
 A PUT naming one component in a `uuid` field changes every component on the page, and a PUT with no

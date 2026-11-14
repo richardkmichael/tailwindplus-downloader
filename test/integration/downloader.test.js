@@ -359,6 +359,28 @@ describe('re-authenticating mid-run', () => {
     assert.ok(site.state.sessions.get(sessionId)?.user, 'the saved session is live and logged in');
   });
 
+  browserTest('a session that ends just before a format change is re-established, and the run completes', async () => {
+    writeCredentials();
+    site.state.expireSessionsWhen = expireOnce('PUT /plus/ui-blocks/language', 3);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 2);
+    assert.match(run.log, /Session expired setting format/);
+    assertCompleteOutput(run.output);
+  });
+
+  browserTest('a format change that keeps finding the session ended is given up on after the limit', async () => {
+    writeCredentials();
+    site.state.expireSessionsWhen = (route) => route === 'PUT /plus/ui-blocks/language';
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Session still invalid for the format change after 3 re-auth attempt\(s\)/);
+  });
+
   browserTest('a session that keeps ending is given up on after the re-authentication limit', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = (route) => route === FEATURE_SECTIONS;
