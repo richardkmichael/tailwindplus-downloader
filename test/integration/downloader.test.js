@@ -347,6 +347,75 @@ describe('re-authenticating mid-run', () => {
     assert.equal(run.output, null);
   });
 
+  // The last of the three responses arrives after the re-login has failed, so its worker finds the
+  // session ended on its own.
+  browserTest('once the session cannot be restored, nothing logs in again', async () => {
+    writeCredentials();
+    site.state.concurrentExpiry = { fromArrival: 3, requests: 3, lateMs: 3000 };
+    site.state.onSessionsExpired = (state) => {
+      state.account.password = 'changed elsewhere';
+    };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    // The first login, and the one re-login that failed.
+    assert.equal(site.state.loginAttempts, 2);
+  });
+
+  browserTest('a format that cannot be restored is reported with the format the account is on', async () => {
+    writeCredentials();
+    // The session ends at the fourth format change, which the site therefore never makes.
+    site.state.expireSessionsWhen = expireOnce('PUT /plus/ui-blocks/language', 3);
+    site.state.onSessionsExpired = (state) => {
+      state.account.password = 'changed elsewhere';
+    };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.equal(site.state.loginAttempts, 2);
+    assert.notEqual(site.state.format, 'react-v4-system');
+    assert.ok(run.log.includes(`Failed to restore initial format react-v4-system; the account is left on ${site.state.format}`), run.log);
+  });
+
+  test('a run that cannot log in again restores the format when the session still works', async () => {
+    writeSession(site.state.createLoggedInSession());
+    site.state.onFormatChange = (state) => {
+      if (state.formatChanges === 4) {
+        state.anonymousPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 1);
+      }
+    };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Re-authentication failed: No credentials found/);
+    assert.equal(site.state.formatChanges, 5);
+    assert.equal(site.state.format, 'react-v4-system');
+    assert.doesNotMatch(run.log, /Failed to restore|Could not confirm/);
+  });
+
+  // Two workers, three pages: one worker finds the session lost while the other is still reading.
+  test('once the session is lost, workers finish the page in hand, take no more, and only then is the format changed', async () => {
+    writeSession(site.state.createLoggedInSession());
+    const events = [];
+    site.state.anonymousPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 1);
+    site.state.beforeRequest = async (route, state) => {
+      if (route.endsWith('/heroes') && state.formatChanges > 0) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+      events.push(route);
+    };
+
+    const run = await runDownloader({ workers: 2 });
+
+    assert.equal(run.exitCode, 1);
+    assert.ok(!events.some(route => route.endsWith('/product-lists')), events.join('\n'));
+    // The first pass's check and page, then the restore's change and check.
+    assert.deepEqual(events.slice(-4).map(route => route.split('/').at(-1)), ['feature-sections', 'heroes', 'language', 'heroes']);
+  });
+
   browserTest('the session a mid-run re-login creates is saved for the next run', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);

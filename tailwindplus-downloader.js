@@ -25,7 +25,7 @@ class DownloaderError extends Error {
 /**
  * Session-level authentication failure.  Unlike an ordinary job failure this is not
  * retryable: every subsequent request would fail the same way, so it aborts the run
- * instead of being re-queued.  Mid-run re-login is deliberately not attempted.
+ * instead of being re-queued.  It is thrown only once re-authenticating has failed.
  */
 class SessionError extends DownloaderError {
   constructor(message) {
@@ -540,11 +540,20 @@ class TailwindPlusDownloader {
     // server-side, so it is restored when the format passes finish.
     this.initialFormat = null;
 
+    // The format the account is on, as far as the site has confirmed.  Unlike `currentFormat`, it
+    // does not change until the site accepts a format change.
+    this.accountFormat = null;
+
     // Mid-run re-authentication state.  `sessionGeneration` increments on each successful
     // re-login; `_reauthPromise` single-flights concurrent re-auth attempts so a burst of
     // simultaneous session expiries across workers triggers exactly one login.
     this.sessionGeneration = 0;
     this._reauthPromise = null;
+
+    // Why the session could not be restored, once that has happened.  Nothing logs in again after
+    // that: the credentials that failed would fail again, and every attempt counts against the
+    // site's login limit.
+    this.sessionLost = null;
 
     // Set when an interrupt is received.  Workers stop taking jobs and the format loop stops
     // advancing, so the run unwinds through its normal teardown instead of being killed.
@@ -573,6 +582,7 @@ class TailwindPlusDownloader {
       this.componentCount = discovery.componentCount;
 
       this.initialFormat = await this._detectFormat();
+      this.accountFormat = this.initialFormat;
       const formats = this._generateFormats(this.initialFormat);
 
       this._showStartMessage();
@@ -1141,6 +1151,9 @@ class TailwindPlusDownloader {
    * @throws {SessionError} When re-authentication fails (e.g. credentials no longer valid)
    */
   _reauthenticate(observedGeneration) {
+    if (this.sessionLost) {
+      return Promise.reject(new SessionError(this.sessionLost));
+    }
     if (this.sessionGeneration > observedGeneration) {
       return Promise.resolve();  // Another worker already refreshed the session; just retry.
     }
@@ -1150,7 +1163,7 @@ class TailwindPlusDownloader {
         try {
           await this._login({ offerSave: false });
         } catch (error) {
-          throw new SessionError(`Re-authentication failed: ${error.message}`);
+          throw this._loseSession(`Re-authentication failed: ${error.message}`);
         }
         this.sessionGeneration++;
         this.logger.info('Re-authentication succeeded; resuming download');
@@ -1159,6 +1172,18 @@ class TailwindPlusDownloader {
       });
     }
     return this._reauthPromise;
+  }
+
+  /**
+   * Records that the session cannot be restored, which stops the workers taking further pages and
+   * every later attempt to log in.
+   *
+   * @param {string} message - Why the session cannot be restored
+   * @returns {SessionError} The error to throw
+   */
+  _loseSession(message) {
+    this.sessionLost = message;
+    return new SessionError(message);
   }
 
   /**
@@ -1194,7 +1219,7 @@ class TailwindPlusDownloader {
 
       // The response is unauthenticated: the session died.  Re-authenticate and retry.
       if (sessionAttempt >= CONFIG.reauthAttempts) {
-        throw new SessionError(`Session still invalid for ${url} after ${sessionAttempt} re-auth attempt(s)`);
+        throw this._loseSession(`Session still invalid for ${url} after ${sessionAttempt} re-auth attempt(s)`);
       }
       this.logger.warn(`Session expired fetching ${url}; re-authenticating (attempt ${sessionAttempt + 1}/${CONFIG.reauthAttempts})`);
       await this._reauthenticate(observedGeneration);
@@ -1327,9 +1352,14 @@ class TailwindPlusDownloader {
 
         // Run workers
         const failedBeforePass = this.failedUrls.length;
-        const workerPromises = workers.map(worker => worker.start());
-        await Promise.all(workerPromises);
+        // Every worker is waited for, even after one fails: a failure ends the pass, and the format
+        // must not change while a worker is still reading a page.
+        const outcomes = await Promise.allSettled(workers.map(worker => worker.start()));
         await Promise.all(workers.map(worker => worker.stop()));
+        const failure = outcomes.find(outcome => outcome.status === 'rejected');
+        if (failure) {
+          throw failure.reason;
+        }
 
         // Recorded after the pass, and only when its eCommerce pages actually downloaded.  Marking
         // beforehand would retire the framework and version on a pass that failed, leaving the two
@@ -1413,11 +1443,12 @@ class TailwindPlusDownloader {
       const sessionEnded = response.status() >= 300 && response.status() < 400 && location &&
         new URL(location, CONFIG.urls.language).pathname === new URL(CONFIG.urls.login).pathname;
       if (!sessionEnded) {
+        this.accountFormat = targetFormat;
         return;
       }
 
       if (sessionAttempt >= CONFIG.reauthAttempts) {
-        throw new SessionError(`Session still invalid for the format change after ${sessionAttempt} re-auth attempt(s)`);
+        throw this._loseSession(`Session still invalid for the format change after ${sessionAttempt} re-auth attempt(s)`);
       }
       this.logger.warn(`Session expired setting format ${targetFormat}; re-authenticating (attempt ${sessionAttempt + 1}/${CONFIG.reauthAttempts})`);
       await this._reauthenticate(observedGeneration);
@@ -1426,6 +1457,10 @@ class TailwindPlusDownloader {
 
   /**
    * Restores the account-level format captured at the start of the run.
+   *
+   * This is attempted even when the session could not be restored, since the one in hand may still
+   * work: a single page served without a user, followed by a login that failed, also ends a run.
+   * Nothing logs in again for it.
    *
    * A failed restore is logged and swallowed.  It must not fail an otherwise successful run, nor
    * replace the error that ended a failed one.
@@ -1441,7 +1476,11 @@ class TailwindPlusDownloader {
     try {
       await this._setFormat(this.initialFormat);
     } catch (error) {
-      this.logger.warn(`Failed to restore initial format ${this.initialFormat}. ${error.message}`);
+      // The site can accept the change and the check that follows still fail.
+      const outcome = this.accountFormat.toString() === this.initialFormat.toString()
+        ? `Could not confirm that the account is back on its initial format ${this.initialFormat}`
+        : `Failed to restore initial format ${this.initialFormat}; the account is left on ${this.accountFormat}`;
+      this.logger.warn(`${outcome}. ${error.message}`);
     }
   }
 
@@ -1730,7 +1769,7 @@ class Worker {
 
     // Job processing loop.  An interrupt stops the worker taking new jobs; the job already in
     // flight is allowed to finish rather than being abandoned mid-request.
-    while (!this.downloader.interrupted && this.downloader.jobQueue.length > 0) {
+    while (!this.downloader.interrupted && !this.downloader.sessionLost && this.downloader.jobQueue.length > 0) {
       const job = this.downloader.jobQueue.shift();
       if (!job) break;
 
