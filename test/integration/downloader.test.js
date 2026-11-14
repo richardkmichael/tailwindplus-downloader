@@ -489,6 +489,17 @@ describe('re-authenticating mid-run', () => {
     assert.match(run.log, /Session still invalid for the format change after 3 re-auth attempt\(s\)/);
   });
 
+  browserTest('a page served without an authenticated user is treated as an ended session', async () => {
+    writeCredentials();
+    site.state.anonymousPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 1);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 2);
+    assertCompleteOutput(run.output);
+  });
+
   browserTest('a session that keeps ending is given up on after the re-authentication limit', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = (route) => route === FEATURE_SECTIONS;

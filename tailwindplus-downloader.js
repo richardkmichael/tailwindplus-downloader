@@ -814,8 +814,9 @@ class TailwindPlusDownloader {
       handleSIGHUP: false
     });
 
-    const contextOptions = fs.existsSync(this.session) ? { storageState: this.session } : {};
-    this.context = await this.browser.newContext(contextOptions);
+    // A login always starts without the saved session.  When the site still accepts it, as it does
+    // after a page served without a user, the login page redirects away and there is no form.
+    this.context = await this.browser.newContext();
     this.context.setDefaultTimeout(CONFIG.timeout);
 
     if (this.options.debugTrace) {
