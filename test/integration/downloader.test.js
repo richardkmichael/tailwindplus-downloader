@@ -412,6 +412,72 @@ describe('restoring a session', () => {
     assert.equal(site.state.logins, 1);
   });
 
+  browserTest('an unreadable session file leads to a fresh login rather than a crash', async () => {
+    writeCredentials();
+    fs.writeFileSync(inWorkDir('session.json'), '{"cookies":[{"value":secret-cookie}]}');
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /No session restored: unreadable session file/);
+    assert.doesNotMatch(run.log, /secret/);
+    assert.equal(site.state.logins, 1);
+  });
+
+  browserTest('a session file without a cookie list leads to a fresh login rather than a crash', async () => {
+    writeCredentials();
+    fs.writeFileSync(inWorkDir('session.json'), JSON.stringify({ cookies: 'none' }));
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /No session restored: session file has no cookie list/);
+    assert.equal(site.state.logins, 1);
+  });
+
+  test('a cookie in a saved session that a request cannot carry is skipped, not fatal', async () => {
+    writeSession({ ...site.state.createLoggedInSession(), browser_set: 'caf\u20ac' });
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.loginAttempts, 0);
+  });
+
+  test('a malformed cookie record in a saved session is skipped, not fatal', async () => {
+    writeSession(site.state.createLoggedInSession());
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    saved.cookies.push({ name: 'browser_set', value: 'x', domain: '127.0.0.1', path: '/', expires: -1 });
+    fs.writeFileSync(inWorkDir('session.json'), JSON.stringify(saved));
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.loginAttempts, 0);
+  });
+
+  test('a malformed optional field in a saved cookie is dropped, not fatal', async () => {
+    writeSession(site.state.createLoggedInSession());
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    saved.cookies[0].partitionKey = 5;
+    fs.writeFileSync(inWorkDir('session.json'), JSON.stringify(saved));
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.loginAttempts, 0);
+  });
+
+  browserTest('a cookie set during login that a request cannot carry is skipped, not fatal', async () => {
+    writeCredentials();
+    site.state.loginPageScript = 'document.cookie = "browser_set=caf\u20ac; path=/"';
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.doesNotMatch(run.log, /Could not verify the new session/);
+  });
+
   browserTest('expired cookies in a saved session are not sent', async () => {
     writeCredentials();
     const cookies = site.state.createLoggedInSession();

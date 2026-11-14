@@ -72,7 +72,7 @@ function renderPage(page, html = '') {
  * shows the error from the login page it was sent back to.  The page itself never navigates, so
  * a browser driving it sees what it sees on the live site.
  */
-function loginForm(errors) {
+function loginForm(errors, extraScript) {
   const error = errors.email ? `<p role="alert">${errors.email}</p>` : '';
   return `<form action="/plus/login">
     <label for="email">Email</label><input id="email" name="email" type="email" required>
@@ -102,6 +102,7 @@ function loginForm(errors) {
       const page = new DOMParser().parseFromString(await response.text(), 'text/html');
       document.querySelector('#errors').innerHTML = page.querySelector('#errors')?.innerHTML ?? '';
     });
+    ${extraScript}
   </script>`;
 }
 
@@ -162,6 +163,8 @@ export async function startFakeSite({
     // `loginPageStatus`, `loginStatus` and `formatStatus` answer the login page, the login form
     // and the format endpoint with that status instead of serving them.
     //
+    // `loginPageScript` is run by the login page, after the form is on it.
+    //
     // `beforeRequest(route, state)` is awaited before every request is handled, so a test can hold
     // a request back or act at a known point in a run.  `acceptWithoutSession`
     // accepts correct credentials without authenticating the session.
@@ -185,6 +188,7 @@ export async function startFakeSite({
     // `fromArrival` on it holds `requests` of them, ends every session, and releases them all, the
     // last one `lateMs` later, by which time the first has logged in again.
     loginPageStatus: null,
+    loginPageScript: '',
     beforeRequest: null,
     concurrentExpiry: null,
     onLogin: null,
@@ -425,7 +429,7 @@ export async function startFakeSite({
     const errors = session.flashedErrors;
     session.flashedErrors = {};
     const page = { component: 'Login', url: '/plus/login', version: 'fake-version', props: { errors, auth: null } };
-    return respond(response, session, 200, { body: renderPage(page, loginForm(errors)) });
+    return respond(response, session, 200, { body: renderPage(page, loginForm(errors, state.loginPageScript)) });
   }
 
   /**

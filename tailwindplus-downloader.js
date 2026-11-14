@@ -364,6 +364,84 @@ function subcategoryOfRequiredFormat(pageData, url, expectedFormat) {
   return subcategory;
 }
 
+// What a cookie's name and value may contain to be sent in a Cookie header.  A browser-written
+// session file can hold values a header cannot carry, such as characters beyond Latin-1, and
+// Playwright refuses the whole request when one is present.
+const COOKIE_NAME = /^[\x21-\x3a\x3c\x3e-\x7e]+$/;
+const COOKIE_VALUE = /^[\x20-\x3a\x3c-\x7e\x80-\xff]*$/;
+const SAME_SITE_VALUES = new Set(['Strict', 'Lax', 'None']);
+
+/**
+ * Reports whether a value read from a session file is a cookie record Playwright accepts and can
+ * send.  Playwright rejects the whole session when any one record is malformed.
+ *
+ * @param {*} cookie - Candidate record
+ * @returns {boolean} True when it can be restored
+ */
+function isCookieRecord(cookie) {
+  return typeof cookie?.name === 'string' && COOKIE_NAME.test(cookie.name) &&
+    typeof cookie.value === 'string' && COOKIE_VALUE.test(cookie.value) &&
+    typeof cookie.domain === 'string' && cookie.domain !== '' &&
+    typeof cookie.path === 'string' && cookie.path.startsWith('/') &&
+    Number.isFinite(cookie.expires) &&
+    typeof cookie.httpOnly === 'boolean' &&
+    typeof cookie.secure === 'boolean' &&
+    SAME_SITE_VALUES.has(cookie.sameSite);
+}
+
+/**
+ * Reduces a list of cookies to those Playwright accepts and can send, as a `storageState`.  Only the
+ * fields checked above are kept, since Playwright also rejects a session for a malformed optional one.
+ *
+ * @param {Array} cookies - Candidate records
+ * @returns {{cookies: Object[], origins: Array}} The usable cookies
+ */
+function usableSession(cookies) {
+  const usable = cookies.filter(isCookieRecord).map(
+    ({ name, value, domain, path, expires, httpOnly, secure, sameSite }) =>
+      ({ name, value, domain, path, expires, httpOnly, secure, sameSite })
+  );
+  return { cookies: usable, origins: [] };
+}
+
+/**
+ * Describes why a JSON file could not be read.  The parser's own message quotes the text around the
+ * fault, which in a session file is part of a cookie, so it is not repeated.
+ *
+ * @param {Error} error - Error from reading or parsing the file
+ * @returns {string} Reason that is safe to log
+ */
+function jsonFileProblem(error) {
+  return error instanceof SyntaxError ? 'not valid JSON' : error.message;
+}
+
+/**
+ * Reads a session file in Playwright's `storageState` format.
+ *
+ * A missing, unreadable or malformed file is not an error: it means there is no session to
+ * restore, and the run logs in instead.  The reason is returned so the caller can log it.
+ *
+ * @param {string} sessionPath - Session file path
+ * @returns {{state: Object|null, skipped: number, problem: string|null}} The usable cookies as a
+ *   `storageState` and the number left out, or why the file could not be used
+ */
+function readSessionFile(sessionPath) {
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+  } catch (error) {
+    const problem = error.code === 'ENOENT' ? 'no session file' : `unreadable session file: ${jsonFileProblem(error)}`;
+    return { state: null, skipped: 0, problem };
+  }
+
+  if (!Array.isArray(state?.cookies)) {
+    return { state: null, skipped: 0, problem: 'session file has no cookie list' };
+  }
+
+  const usable = usableSession(state.cookies);
+  return { state: usable, skipped: state.cookies.length - usable.cookies.length, problem: null };
+}
+
 /**
  * Sends a request through the given HTTP client.  A request that gets no response at all, such as
  * one refused or timed out, is reported as a DownloaderError naming the URL; Playwright's own error
@@ -762,7 +840,14 @@ class TailwindPlusDownloader {
       this.logger.debug(`Tracing enabled, traces will be saved to: ${this.tracesDir}`);
     }
 
-    await this._openRequestContext();
+    const { state, skipped, problem } = readSessionFile(this.session);
+    if (problem) {
+      this.logger.debug(`No session restored: ${problem}`);
+    } else {
+      this.logger.debug(`Loaded ${state.cookies.length} cookie(s) from saved session, skipped ${skipped} unusable`);
+    }
+
+    await this._openRequestContext(state);
 
     if (await this._validateSession()) {
       this.logger.debug('Using existing valid session');
@@ -775,23 +860,17 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Opens the HTTP client, carrying the given session's cookies, or else the saved session's when
-   * there is one.
+   * Opens the HTTP client, carrying the given session's cookies.
    *
    * Replacing the client is the only way to give it a new session, since its cookie jar cannot be
    * written to directly, so a fresh login opens another one.  The previous client is retired
    * rather than disposed: a worker may still be mid-request on it, and disposing would abort that.
    *
-   * @param {Object} [storageState] - Session to open with, in Playwright's `storageState` format
+   * @param {Object|null} storageState - Session to open with, in Playwright's `storageState`
+   *   format, or null for none
    */
   async _openRequestContext(storageState) {
-    const contextOptions = {};
-    if (storageState) {
-      contextOptions.storageState = storageState;
-    } else if (fs.existsSync(this.session)) {
-      contextOptions.storageState = this.session;
-      this.logger.debug('Loading saved session');
-    }
+    const contextOptions = storageState ? { storageState } : {};
 
     if (this.requestContext) {
       this.retiredRequestContexts.push(this.requestContext);
@@ -932,7 +1011,7 @@ class TailwindPlusDownloader {
       }
 
       this.logger.debug('Login successful');
-      storageState = await this.context.storageState();
+      storageState = usableSession((await this.context.storageState()).cookies);
     } finally {
       await this._closeBrowser();
     }
