@@ -2006,6 +2006,14 @@ function parseArgs() {
       describe: 'Overwrite existing output file or directory without prompting'
     })
     .check((argv) => {
+      // yargs collects an option given more than once into an array, which no option here accepts:
+      // a repeated --session would reach the file system as an array, and a repeated --workers
+      // passes the bounds checks below because an array compares as NaN.
+      const repeated = Object.keys(argv).find(key => key !== '_' && Array.isArray(argv[key]));
+      if (repeated) {
+        throw new Error(`--${repeated} was given more than once`);
+      }
+
       // Validate workers bounds
       if (argv.workers <= 0) {
         throw new Error('workers must be a positive number');
