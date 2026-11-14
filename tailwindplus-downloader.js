@@ -34,6 +34,18 @@ class SessionError extends DownloaderError {
   }
 }
 
+/**
+ * An interrupt received at a prompt, or before the download started.  Nothing has changed on the
+ * account before then, so the run stops where it is rather than winding down through the format
+ * passes.
+ */
+class InterruptedError extends DownloaderError {
+  constructor() {
+    super('Interrupted; no output written');
+    this.name = 'InterruptedError';
+  }
+}
+
 const LogLevel = {
   DEBUG: 1,
   INFO: 2,
@@ -575,14 +587,18 @@ class TailwindPlusDownloader {
     try {
       await this._checkOutputExists();
       await this._initializeSession();
+      this._stopIfInterrupted();
 
       const discovery = await this._discoverUrls();
       this.urls = discovery.urls;
       this.urlCount = discovery.urlCount;
       this.componentCount = discovery.componentCount;
+      this._stopIfInterrupted();
 
-      this.initialFormat = await this._detectFormat();
-      this.accountFormat = this.initialFormat;
+      const initialFormat = await this._detectFormat();
+      this._stopIfInterrupted();
+      this.initialFormat = initialFormat;
+      this.accountFormat = initialFormat;
       const formats = this._generateFormats(this.initialFormat);
 
       this._showStartMessage();
@@ -616,10 +632,13 @@ class TailwindPlusDownloader {
       // Logged here rather than after teardown, which closes the logger.  An unexpected error is
       // recorded before rethrowing, so `--log` captures why the run died; the rethrow still
       // reaches the top-level handler, which reports it on the console and sets the exit code.
-      if (error instanceof DownloaderError) {
+      if (error instanceof InterruptedError) {
+        this.logger.warn(error.message);
+        exitCode = INTERRUPT_EXIT_CODE;
+      } else if (error instanceof DownloaderError) {
         this.logger.error(error.message);
         this.logger.error('Exiting');
-        exitCode = 1;
+        exitCode = this.interrupted ? INTERRUPT_EXIT_CODE : 1;
       } else {
         this.logger.error(`Unexpected error: ${error.stack || error.message}`);
         throw error;
@@ -632,6 +651,43 @@ class TailwindPlusDownloader {
     if (exitCode !== 0) {
       process.exit(exitCode);
     }
+  }
+
+  /**
+   * Stops the run when an interrupt arrived during one of the steps before the download.  Those
+   * steps do not check for one themselves, and each can take seconds.
+   *
+   * @throws {InterruptedError} When an interrupt has been received
+   */
+  _stopIfInterrupted() {
+    if (this.interrupted) {
+      throw new InterruptedError();
+    }
+  }
+
+  /**
+   * Prompts on the terminal.  A terminal prompt reads Ctrl-C itself, so no signal is raised for it;
+   * it is recorded here as the interrupt it is.
+   *
+   * @param {Object} options - Options for `read`
+   * @returns {Promise<string>} The answer
+   * @throws {InterruptedError} When interrupted, before or during the prompt
+   */
+  async _prompt(options) {
+    this._stopIfInterrupted();
+
+    let answer;
+    try {
+      answer = await read(options);
+    } catch (error) {
+      if (error.message !== 'canceled') {
+        throw error;
+      }
+      this.interrupted = true;
+    }
+
+    this._stopIfInterrupted();
+    return answer;
   }
 
   /**
@@ -692,6 +748,7 @@ class TailwindPlusDownloader {
       return;
     }
 
+    this._stopIfInterrupted();
     this.logger.debug('Authentication required');
     await this._login();
   }
@@ -833,7 +890,7 @@ class TailwindPlusDownloader {
           if (!process.stdin.isTTY) {
             throw new DownloaderError('Login failed: bad credentials. Cannot prompt for new credentials in non-interactive mode.');
           }
-          const answer = (await read({ prompt: 'Try again with new credentials? [Y/n]: ' })).toLowerCase();
+          const answer = (await this._prompt({ prompt: 'Try again with new credentials? [Y/n]: ' })).toLowerCase();
           if (answer === 'n' || answer === 'no') {
             throw new DownloaderError('User aborted after failed login attempt.');
           }
@@ -996,8 +1053,8 @@ class TailwindPlusDownloader {
 
   async _promptCredentials() {
     this.logger.info('\nTailwindPlus login required.');
-    const email = await read({ prompt: 'Email: ' });
-    const password = await read({ prompt: 'Password: ', silent: true, replace: '*' });
+    const email = await this._prompt({ prompt: 'Email: ' });
+    const password = await this._prompt({ prompt: 'Password: ', silent: true, replace: '*' });
     return { email: email.trim(), password: password.trim(), source: 'prompt' };
   }
 
@@ -1024,7 +1081,7 @@ class TailwindPlusDownloader {
 
       process.stderr.write(`\nOutput ${kind} exists: ${output}\n`);
       process.stderr.write('Overwrite?  Will result in data loss.\n');
-      const answer = await read({ prompt: '> NO/yes  (type `yes`): ' });
+      const answer = await this._prompt({ prompt: '> NO/yes  (type `yes`): ' });
       if (answer.trim() !== 'yes') {
         throw new DownloaderError('Aborted.');
       }
@@ -1041,7 +1098,7 @@ class TailwindPlusDownloader {
   async _trySaveCredentials(credentials) {
     if (!process.stdin.isTTY) return;
 
-    const save = await read({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
+    const save = await this._prompt({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
       fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));

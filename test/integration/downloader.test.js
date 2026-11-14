@@ -98,12 +98,19 @@ function writeSession(cookies) {
   fs.writeFileSync(inWorkDir('session.json'), JSON.stringify({ cookies: records, origins: [] }));
 }
 
+// Makes the downloader take its pipes for a terminal, so that it prompts and reads key presses.
+const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout.isTTY = true;';
+
 /**
- * Runs the downloader against the fake site, non-interactively, and collects what it produced.
- * Each option is passed once: yargs collects a repeated option into an array.
+ * Runs the downloader against the fake site and collects what it produced.  Each option is passed
+ * once: yargs collects a repeated option into an array.
+ *
+ * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
+ * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, answers = null, onSpawn = null } = {}) {
   const args = [
+    ...(answers ? ['--import', TERMINAL_STUB] : []),
     DOWNLOADER,
     `--output=${inWorkDir('output.json')}`,
     `--session=${session}`,
@@ -124,8 +131,24 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
 
     let stderr = '';
     child.stderr.on('data', chunk => { stderr += chunk; });
-    child.stdout.resume();
-    child.stdin.end();
+    let stdout = '';
+    const unanswered = new Map(Object.entries(answers ?? {}));
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      for (const [prompt, keys] of unanswered) {
+        if (stdout.includes(prompt)) {
+          unanswered.delete(prompt);
+          child.stdin.write(keys);
+        }
+      }
+      // Unlike a terminal, a pipe left open would keep the finished run from exiting.
+      if (unanswered.size === 0) {
+        child.stdin.end();
+      }
+    });
+    if (!answers) {
+      child.stdin.end();
+    }
 
     child.on('error', reject);
     child.on('close', (exitCode, signal) => {
@@ -489,6 +512,130 @@ describe('format changes', () => {
     assert.equal(run.exitCode, 130, run.log);
     assert.equal(run.output, null);
     assert.equal(site.state.format, 'html-v3-light');
+  });
+
+  test('an interrupt before the download starts stops the run without changing the format', async () => {
+    writeSession(site.state.createLoggedInSession());
+    let child = null;
+    site.state.beforeRequest = async (route) => {
+      if (route === 'GET /plus/ui-blocks') {
+        child.kill('SIGINT');
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    };
+
+    const run = await runDownloader({ onSpawn: spawned => { child = spawned; } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.match(run.log, /Interrupted; no output written/);
+    assert.equal(site.state.formatChangeAttempts, 0);
+    assert.equal(run.output, null);
+  });
+
+  test('an interrupt while the format is detected stops the run without changing the format', async () => {
+    writeSession(site.state.createLoggedInSession());
+    let child = null;
+    site.state.beforeRequest = async (route) => {
+      if (route.endsWith('/heroes')) {
+        child.kill('SIGINT');
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    };
+
+    const run = await runDownloader({ onSpawn: spawned => { child = spawned; } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.equal(site.state.formatChangeAttempts, 0);
+  });
+
+  test('an interrupt while the saved session is checked stops the run without logging in', async () => {
+    writeCredentials();
+    let child = null;
+    const routes = [];
+    site.state.beforeRequest = async (route) => {
+      routes.push(route);
+      if (route === 'GET /plus') {
+        child.kill('SIGINT');
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    };
+
+    const run = await runDownloader({ onSpawn: spawned => { child = spawned; } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    // The check is redirected to the login page, which is as far as the run goes.
+    assert.deepEqual(routes, ['GET /plus', 'GET /plus/login']);
+  });
+
+  for (const [prompt, answers] of [
+    ['email', { 'Email:': '\x03' }],
+    ['password', { 'Email:': 'user@example.com\r', 'Password:': '\x03' }]
+  ]) {
+    test(`Ctrl-C at the ${prompt} prompt stops the run`, async () => {
+      const run = await runDownloader({ answers });
+
+      assert.equal(run.exitCode, 130, run.log);
+      assert.match(run.log, /Interrupted; no output written/);
+      assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
+      assert.equal(site.state.loginAttempts, 0);
+    });
+  }
+
+  test('Ctrl-C at the overwrite prompt stops the run and keeps the file', async () => {
+    fs.writeFileSync(inWorkDir('output.json'), '{"kept":true}');
+
+    const run = await runDownloader({ answers: { 'NO/yes': '\x03' } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.deepEqual(run.output, { kept: true });
+  });
+
+  test('Ctrl-C at a mid-run login prompt restores the starting format and exits 130', async () => {
+    writeSession(site.state.createLoggedInSession());
+    site.state.onFormatChange = (state) => {
+      if (state.formatChanges === 4) {
+        state.anonymousPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 1);
+      }
+    };
+
+    const run = await runDownloader({ answers: { 'Email:': '\x03' } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.equal(site.state.format, 'react-v4-system');
+    assert.equal(run.output, null);
+  });
+
+  browserTest('an interrupt during a login that is refused exits 130', async () => {
+    writeCredentials('wrong password');
+    let child = null;
+    site.state.beforeRequest = async (route) => {
+      if (route === 'POST /plus/login') {
+        child.kill('SIGINT');
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    };
+
+    const run = await runDownloader({ onSpawn: spawned => { child = spawned; } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.equal(site.state.loginAttempts, 1);
+  });
+
+  browserTest('an interrupt during login stops the run once the login finishes', async () => {
+    writeCredentials();
+    let child = null;
+    site.state.beforeRequest = async (route) => {
+      if (route === 'POST /plus/login') {
+        child.kill('SIGINT');
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    };
+
+    const run = await runDownloader({ onSpawn: spawned => { child = spawned; } });
+
+    assert.equal(run.exitCode, 130, run.log);
+    assert.doesNotMatch(run.log, /Discovering component URLs/);
+    assert.equal(site.state.formatChangeAttempts, 0);
   });
 
   browserTest('a format change the site rejects fails the run and names the status', async () => {
