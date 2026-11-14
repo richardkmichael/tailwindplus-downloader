@@ -365,6 +365,27 @@ function subcategoryOfRequiredFormat(pageData, url, expectedFormat) {
 }
 
 /**
+ * Sends a request through the given HTTP client.  A request that gets no response at all, such as
+ * one refused or timed out, is reported as a DownloaderError naming the URL; Playwright's own error
+ * carries a call log that is no use to the reader.
+ *
+ * @param {APIRequestContext} requestContext - HTTP client to send through
+ * @param {'get'|'put'} method - Request method
+ * @param {string} url - Request URL
+ * @param {Object} [options] - Request options, merged over the default timeout
+ * @returns {Promise<APIResponse>} The response, whatever its status
+ * @throws {DownloaderError} When no response arrives
+ */
+async function sendRequest(requestContext, method, url, options = {}) {
+  try {
+    return await requestContext[method](url, { timeout: CONFIG.timeout, ...options });
+  } catch (error) {
+    const reason = error.message.split('\n')[0];
+    throw new DownloaderError(`Request to ${url} failed: ${reason}`);
+  }
+}
+
+/**
  * Sends the format-setting PUT through the given HTTP client, authenticated with the XSRF token
  * from the client's own cookie jar, setting the account-wide format.
  *
@@ -374,7 +395,8 @@ function subcategoryOfRequiredFormat(pageData, url, expectedFormat) {
  * @param {APIRequestContext} requestContext - HTTP client whose session the format is set for
  * @param {Object} data - Request body; `snippet_lang` names the format
  * @returns {Promise<APIResponse>} The response
- * @throws {DownloaderError} When the client has no XSRF-TOKEN cookie, or the request is rejected
+ * @throws {DownloaderError} When the client has no XSRF-TOKEN cookie, or the request gets no
+ *   response or is rejected
  */
 async function putSnippetLanguage(requestContext, data) {
   const state = await requestContext.storageState();
@@ -383,11 +405,10 @@ async function putSnippetLanguage(requestContext, data) {
     throw new DownloaderError('no XSRF-TOKEN cookie');
   }
 
-  const response = await requestContext.put(CONFIG.urls.language, {
+  const response = await sendRequest(requestContext, 'put', CONFIG.urls.language, {
     headers: { 'x-xsrf-token': decodeURIComponent(xsrfToken.value) },
     data,
-    maxRedirects: 0,
-    timeout: CONFIG.timeout
+    maxRedirects: 0
   });
 
   if (response.status() >= 400) {
@@ -832,11 +853,12 @@ class TailwindPlusDownloader {
    * session is `invalid`, and credentials will be prompted for again.
    *
    * @returns {Promise<boolean>} True if session is valid (user is logged in)
+   * @throws {DownloaderError} When the site does not respond
    */
   async _validateSession() {
     this.logger.debug('Validating session');
 
-    const response = await this.requestContext.get(CONFIG.urls.plus, { timeout: CONFIG.timeout });
+    const response = await sendRequest(this.requestContext, 'get', CONFIG.urls.plus);
 
     // An expired session redirects to the login page, which carries no authenticated user.
     const pageData = response.url().includes('/login')
@@ -1137,7 +1159,7 @@ class TailwindPlusDownloader {
     const debugUrlFilter = this._initializeDebugFilter();
 
     // The product list is server-rendered into the page, so it is read rather than waited for.
-    const response = await this.requestContext.get(url, { timeout: CONFIG.timeout });
+    const response = await sendRequest(this.requestContext, 'get', url);
     if (!response.ok()) {
       throw new DownloaderError(`Request to ${url} failed with HTTP ${response.status()}`);
     }
@@ -1260,7 +1282,7 @@ class TailwindPlusDownloader {
   async _fetchPageData(url) {
     for (let sessionAttempt = 0; ; sessionAttempt++) {
       const observedGeneration = this.sessionGeneration;
-      const response = await this.requestContext.get(url, { timeout: CONFIG.timeout });
+      const response = await sendRequest(this.requestContext, 'get', url);
 
       // A non-2xx that is not a login redirect is a transient/server problem, not a session
       // problem: surface it as retryable so the normal job retry handles it.

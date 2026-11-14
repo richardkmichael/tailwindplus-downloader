@@ -11,6 +11,7 @@ import { test, describe, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -279,6 +280,21 @@ describe('logging in', () => {
     assert.equal(run.exitCode, 1);
     assert.match(run.log, /No credentials found/);
     assert.equal(site.state.loginAttempts, 0);
+  });
+
+  test('a site that cannot be reached fails the run with a message, not a crash', async () => {
+    writeCredentials();
+    const closed = http.createServer();
+    await new Promise(resolve => closed.listen(0, '127.0.0.1', resolve));
+    const unreachable = `http://127.0.0.1:${closed.address().port}`;
+    await new Promise(resolve => closed.close(resolve));
+
+    const run = await runDownloader({ baseUrl: unreachable });
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Request to .*\/plus failed: .*ECONNREFUSED/);
+    assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
+    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
   });
 });
 
@@ -650,6 +666,29 @@ describe('format changes', () => {
 });
 
 describe('failed pages', () => {
+  test('a discovery page that gets no answer ends the run with a message, not a crash', async () => {
+    writeSession(site.state.createLoggedInSession());
+    site.state.droppedRoutes.add('GET /plus/ui-blocks');
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks failed: /);
+    assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
+  });
+
+  test('a format change that gets no answer ends the run with a message, not a crash', async () => {
+    writeSession(site.state.createLoggedInSession());
+    site.state.droppedRoutes.add('PUT /plus/ui-blocks/language');
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks\/language failed: /);
+    assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
+    assert.equal(run.output, null);
+  });
+
   browserTest('a discovery page that fails ends the run, naming the status', async () => {
     writeCredentials();
     site.state.failingPages.set('/plus/ui-blocks', Infinity);

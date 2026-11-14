@@ -175,6 +175,9 @@ export async function startFakeSite({
     // carries no authenticated user.  `failingFormatChanges` holds the attempt numbers, counted
     // from 1, of format changes that answer 500.
     //
+    // `droppedRoutes` holds the routes, as `"METHOD /path"`, whose connection is closed without an
+    // answer.
+    //
     // `onLogin` runs after each successful login, and `onFormatChange` after each format change.
     //
     // `concurrentExpiry`, as `{ fromArrival, requests, lateMs }`, makes several workers find the
@@ -193,7 +196,8 @@ export async function startFakeSite({
     acceptWithoutSession: false,
     expireSessionsWhen: null,
     onSessionsExpired: null,
-    failingPages: new Map()
+    failingPages: new Map(),
+    droppedRoutes: new Set()
   });
 
   const state = initial();
@@ -494,6 +498,11 @@ export async function startFakeSite({
     const route = `${request.method} ${url.pathname}`;
 
     await state.beforeRequest?.(route, state);
+
+    if (state.droppedRoutes.has(route)) {
+      request.socket.destroy();
+      return;
+    }
     await holdForConcurrentExpiry(request, url);
 
     if (state.expireSessionsWhen?.(route, state)) {
