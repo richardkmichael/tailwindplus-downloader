@@ -43,7 +43,7 @@ Each run writes to a fresh `test/smoke-test-runs/run.PID/` directory so runs nev
 
 Every test that downloads needs a session or credentials file and skips without one, so a
 credential-free run covers argument handling, the abort paths and the diff tool.  CI runs in that
-configuration; a real download is exercised by the weekly site-monitor workflow instead.
+configuration; a real download is exercised by the weekly tailwindplus-monitor workflow instead.
 
 Run only tests whose names contain a filter string (case-sensitive):
 

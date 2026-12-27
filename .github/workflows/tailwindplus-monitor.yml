@@ -18,10 +18,10 @@
 # It never runs on a pull request.  The credentials are Actions secrets, which a
 # Dependabot-triggered run cannot read, so a dependency bump never gets to see them.
 #
-# Requires a site-monitor environment holding two secrets: TAILWINDPLUS_EMAIL and
+# Requires a tailwindplus-monitor environment holding two secrets: TAILWINDPLUS_EMAIL and
 # TAILWINDPLUS_PASSWORD.
 
-name: Site monitor
+name: TailwindPlus monitor
 
 on:
   schedule:
@@ -32,7 +32,7 @@ on:
 # A run sets the account-level format and restores it at the end, so two overlapping
 # runs would fight over it.
 concurrency:
-  group: site-monitor
+  group: tailwindplus-monitor
   cancel-in-progress: false
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
     # dispatching it against a branch as the only way to check a change that nothing short
     # of a real download would catch.  Restricting the environment to the default branch
     # would take that away.
-    environment: site-monitor
+    environment: tailwindplus-monitor
 
     steps:
       - uses: actions/checkout@v7
