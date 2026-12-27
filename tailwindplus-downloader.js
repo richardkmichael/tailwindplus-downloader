@@ -1711,7 +1711,7 @@ class TailwindPlusDownloader {
   async _trySaveCredentials(credentials) {
     if (!process.stdin.isTTY) return;
 
-    const save = await this._prompt({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
+    const save = await this._prompt({ prompt: `\nSave credentials to file '${path.resolve(this.credentials)}'? (WARNING: Security risk) [y/N]: ` });
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
       try {
