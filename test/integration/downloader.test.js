@@ -393,6 +393,19 @@ describe('logging in', () => {
     assertCompleteOutput(run.output);
   });
 
+  browserTest('credentials that cannot be saved do not fail the run', async () => {
+    fs.mkdirSync(inWorkDir('credentials.json'));
+    const { email, password } = site.state.account;
+
+    const run = await runDownloader({
+      answers: { 'Email:': `${email}\r`, 'Password:': `${password}\r`, 'Save credentials': 'y\r' }
+    });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /Could not save the credentials to /);
+    assertCompleteOutput(run.output);
+  });
+
   test('a run with neither a session nor credentials fails without prompting', async () => {
     const run = await runDownloader();
 

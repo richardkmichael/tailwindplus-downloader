@@ -1310,8 +1310,12 @@ class TailwindPlusDownloader {
     const save = await this._prompt({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
-      fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));
-      this.logger.info(`Credentials saved to ${this.credentials}`);
+      try {
+        fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));
+        this.logger.info(`Credentials saved to ${this.credentials}`);
+      } catch (error) {
+        this.logger.warn(`Could not save the credentials to ${this.credentials}: ${error.message}`);
+      }
     }
   }
 
