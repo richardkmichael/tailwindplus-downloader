@@ -658,6 +658,9 @@ class TailwindPlusDownloader {
     // Components actually downloaded.  Set when the output metadata is built.
     this.capturedComponentCount = null;
 
+    // Set when the output directory holds an earlier download that is to be overwritten.
+    this.replaceOutputDir = false;
+
     this.urls = [];
     this.urlCount = 0;
     this.jobQueue = [];
@@ -1309,11 +1312,9 @@ class TailwindPlusDownloader {
       this.logger.warn(`Output ${kind} exists: ${output} — overwriting.`);
     }
 
-    // For directories: delete before recreating to eliminate stale orphan files.
-    // JSON writeFileSync already replaces atomically, no pre-deletion needed.
-    if (isDir) {
-      fs.rmSync(output, { recursive: true });
-    }
+    // A JSON file is replaced by writing it.  A directory is deleted first, so no file from the
+    // previous download is left in it, but only once there is a download to replace it with.
+    this.replaceOutputDir = isDir;
   }
 
   async _trySaveCredentials(credentials) {
@@ -1919,6 +1920,9 @@ class TailwindPlusDownloader {
     const metadata = this._buildMetadata();
 
     this.logger.debug(`Writing component directory: ${outputDir}`);
+    if (this.replaceOutputDir) {
+      fs.rmSync(outputDir, { recursive: true, force: true });
+    }
     fs.mkdirSync(outputDir, { recursive: true });
 
     this._writeComponentFiles(outputDir, this.componentData, []);

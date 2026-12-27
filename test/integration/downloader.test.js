@@ -109,11 +109,12 @@ const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout
  * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
  * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, answers = null, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', extraArgs = [], answers = null, onSpawn = null } = {}) {
   const args = [
     ...(answers ? ['--import', TERMINAL_STUB] : []),
     DOWNLOADER,
-    `--output=${inWorkDir('output.json')}`,
+    `--output=${inWorkDir(output)}`,
+    ...extraArgs,
     `--session=${session}`,
     `--credentials=${inWorkDir('credentials.json')}`,
     '--log',
@@ -159,7 +160,7 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
         exitCode,
         signal,
         stderr,
-        log: read('output.log') ?? '',
+        log: read(`${path.basename(output, '.json')}.log`) ?? '',
         output: outputText ? JSON.parse(outputText) : null
       });
     });
@@ -890,6 +891,32 @@ describe('format changes', () => {
 
     assert.equal(run.exitCode, 1);
     assert.match(run.log, /Failed to set format\. request rejected with HTTP 419/);
+  });
+});
+
+describe('overwriting a directory', () => {
+  const overwrite = { output: 'components', extraArgs: ['--output-format=dir', '--overwrite'] };
+
+  beforeEach(() => {
+    fs.mkdirSync(inWorkDir('components'));
+    fs.writeFileSync(inWorkDir('components/earlier.txt'), 'earlier');
+  });
+
+  test('a run that fails leaves the earlier download in place', async () => {
+    const run = await runDownloader(overwrite);
+
+    assert.equal(run.exitCode, 1);
+    assert.deepEqual(fs.readdirSync(inWorkDir('components')), ['earlier.txt']);
+  });
+
+  test('a run that completes leaves nothing of the earlier download', async () => {
+    writeSession(site.state.createLoggedInSession());
+
+    const run = await runDownloader(overwrite);
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.ok(fs.existsSync(inWorkDir('components/metadata.json')));
+    assert.equal(fs.existsSync(inWorkDir('components/earlier.txt')), false);
   });
 });
 
