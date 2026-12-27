@@ -32,7 +32,8 @@ node tailwindplus-downloader.js \
 Re-run with --log and --debug and paste the contents of the .log file here.
 The log file is created alongside the output file with a .log extension.
 
-Redact your email address if it appears in the log.
+The downloader replaces your email address, password and session cookies in the log with
+[REDACTED ...] labels.  Check the log for them before posting it all the same.
 -->
 
 <details>

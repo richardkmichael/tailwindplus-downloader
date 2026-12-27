@@ -5,8 +5,10 @@
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 
 import {
+  Redactor,
   decodeHtmlEntities,
   parseDataPageFromHtml,
   isEcommerceUrl,
@@ -166,5 +168,69 @@ describe('sortSnippetsRecursively', () => {
     sortSnippetsRecursively(data);
 
     assert.deepEqual(data.Product.Category.Sub.Item.snippets.map(s => s.name), ['html', 'vue']);
+  });
+});
+
+describe('Redactor', () => {
+  const credentials = { email: 'user@example.com', password: 'p"a\\s\'s w%rd', source: 'prompt' };
+  const passwordLabel = '[REDACTED password, matches prompt]';
+
+  test('leaves text alone when nothing has been loaded', () => {
+    assert.equal(new Redactor().redact('user@example.com'), 'user@example.com');
+  });
+
+  test('replaces every occurrence, naming where the value was loaded from', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials(credentials);
+    assert.equal(redactor.redact(`${credentials.email} ${credentials.password} ${credentials.password}`),
+      `[REDACTED email, matches prompt] ${passwordLabel} ${passwordLabel}`);
+  });
+
+  test('replaces a password that has been quoted, inspected or URL-encoded', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials(credentials);
+    const { password } = credentials;
+    assert.equal(redactor.redact(JSON.stringify({ password })), `{"password":"${passwordLabel}"}`);
+    assert.equal(redactor.redact(encodeURIComponent(password)), passwordLabel);
+    assert.ok(redactor.redact(inspect({ password })).includes(passwordLabel));
+  });
+
+  test('a value that differs from the one loaded gets no label', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials({ ...credentials, password: 'correct horse' });
+    assert.equal(redactor.redact('correct hors'), 'correct hors');
+  });
+
+  test('a secret that contains another is replaced whole, and labels are not searched', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials({ email: 'password', password: 'password123', source: 'credentials file' });
+    assert.equal(redactor.redact('password123 password'),
+      '[REDACTED password, matches credentials file] [REDACTED email, matches credentials file]');
+  });
+
+  test('the label follows the latest source of the same value', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials({ ...credentials, source: 'credentials file' });
+    redactor.addCredentials(credentials);
+    assert.equal(redactor.redact(credentials.password), passwordLabel);
+  });
+
+  test('replaces cookie values, encoded or decoded, but not short flags', () => {
+    const redactor = new Redactor();
+    redactor.addCookies([{ value: 'abcdefghijklmnop%3D' }, { value: '1' }]);
+    assert.equal(redactor.redact('abcdefghijklmnop%3D abcdefghijklmnop= 1'),
+      '[REDACTED session cookie] [REDACTED session cookie] 1');
+  });
+
+  test('replaces session headers whose values were never loaded', () => {
+    const text = 'GET /plus\n  - cookie: tailwind_plus_session=new; b=2\n  - x-xsrf-token: new\n  - accept: */*';
+    assert.equal(new Redactor().redact(text),
+      'GET /plus\n  - cookie: [REDACTED session cookie]\n  - x-xsrf-token: [REDACTED session cookie]\n  - accept: */*');
+  });
+
+  test('an empty password matches nothing', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials({ ...credentials, password: '' });
+    assert.equal(redactor.redact('abc'), 'abc');
   });
 });
