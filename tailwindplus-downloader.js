@@ -406,7 +406,7 @@ function usableSession(cookies) {
 
 /**
  * Describes why a JSON file could not be read.  The parser's own message quotes the text around the
- * fault, which in a session file is part of a cookie, so it is not repeated.
+ * fault, which can be part of a cookie or a password, so it is not repeated.
  *
  * @param {Error} error - Error from reading or parsing the file
  * @returns {string} Reason that is safe to log
@@ -1139,8 +1139,14 @@ class TailwindPlusDownloader {
     const submitButton = page.getByRole('button', { name: 'Sign in to account' });
 
     while (Date.now() - startTime < timeout) {
-      await emailInput.fill(email);
-      await passwordInput.fill(password);
+      try {
+        await emailInput.fill(email);
+        await passwordInput.fill(password);
+      } catch {
+        // Playwright's error is dropped, not repeated: it quotes the text being filled in, which
+        // would put the password in the log.
+        throw new DownloaderError('Login form could not be filled in: its email or password field is missing or disabled');
+      }
 
       // --- Promise Declarations with Result Transformation ---
 
@@ -1184,21 +1190,30 @@ class TailwindPlusDownloader {
         throw error;
       });
 
-      // Click the button to trigger one of the outcomes.
-      await submitButton.click();
-
-      // Arrange the promises; one of the outcomes will occur, determining what is done next.
-      const winner = await Promise.race([
+      // Arrange the promises; one of the outcomes will occur, determining what is done next.  This
+      // comes before the click because they can time out while it waits for the button, and a
+      // rejection nothing handles ends the process.
+      const outcome = Promise.race([
         navigationPromise,
         validationFailedPromise,
         badCredentialsPromise,
         refusedPromise
-      ]).catch(error => {
-        if (error.name === 'TimeoutError') return 'timeout';
-        throw error;
-      });
+      ]).catch(error => (error.name === 'TimeoutError' ? 'timeout' : { error }));
+
+      // Click the button to trigger one of the outcomes.
+      try {
+        await submitButton.click();
+      } catch (error) {
+        throw new DownloaderError(`Login form could not be submitted: ${error.message.split('\n')[0]}`);
+      }
+
+      const winner = await outcome;
 
       // --- Handle the winner of the race ---
+
+      if (winner?.error) {
+        throw winner.error;
+      }
 
       if (winner?.refusedWith) {
         throw new DownloaderError(`Login form returned HTTP ${winner.refusedWith}`);
@@ -1233,10 +1248,14 @@ class TailwindPlusDownloader {
   _tryLoadCredentials(path) {
     try {
       const credentials = JSON.parse(fs.readFileSync(path, 'utf8'));
+      if (typeof credentials?.email !== 'string' || typeof credentials.password !== 'string') {
+        this.logger.debug(`Failed credentials load: no email and password in ${path}`);
+        return null;
+      }
       this.logger.debug(`Credentials loaded from: ${path}`);
       return { email: credentials.email, password: credentials.password, source: 'file' };
     } catch (error) {
-      this.logger.debug(`Failed credentials load: ${error.message}`);
+      this.logger.debug(`Failed credentials load: ${jsonFileProblem(error)}`);
       return null;
     }
   }

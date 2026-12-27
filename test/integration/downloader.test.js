@@ -306,6 +306,33 @@ describe('logging in', () => {
     assert.equal(site.state.loginAttempts, 0);
   });
 
+  for (const [element, script, message] of [
+    ['a password field', 'form.password.disabled = true', /Login form could not be filled in/],
+    ['a button', 'form.querySelector("button").disabled = true', /Login form could not be submitted/]
+  ]) {
+    browserTest(`a login form with ${element} that stays disabled fails the run without revealing the password`, async () => {
+      writeCredentials();
+      site.state.loginPageScript = script;
+
+      const run = await runDownloader();
+
+      assert.equal(run.exitCode, 1);
+      assert.match(run.log, message);
+      assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
+      assert.ok(!(run.log + run.stderr).includes(site.state.account.password));
+    });
+  }
+
+  test('a credentials file that is not valid JSON is reported without quoting it', async () => {
+    fs.writeFileSync(inWorkDir('credentials.json'), '{"password":correct-horse}');
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Failed credentials load: not valid JSON/);
+    assert.doesNotMatch(run.log + run.stderr, /correct/);
+  });
+
   // The form follows the redirect back to the login page, which shows no error, so the browser
   // cannot tell this from a login still in progress.
   browserTest('a login the site accepts without creating a session fails the run', async () => {
