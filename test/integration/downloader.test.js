@@ -103,7 +103,7 @@ function newestInWorkDir(extension) {
  * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
  * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', dataHome = inWorkDir('data'), extraArgs = [], imports = [], answers = null, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), credentials = inWorkDir('credentials.json'), baseUrl = site.url, workers = 3, output = 'output.json', dataHome = inWorkDir('data'), extraArgs = [], imports = [], answers = null, onSpawn = null } = {}) {
   const args = [
     ...(answers ? ['--import', TERMINAL_STUB] : []),
     ...imports.flatMap(module => ['--import', module]),
@@ -111,7 +111,7 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
     ...(output ? [`--output=${inWorkDir(output)}`] : []),
     ...extraArgs,
     `--session=${session}`,
-    `--credentials=${inWorkDir('credentials.json')}`,
+    `--credentials=${credentials}`,
     '--log',
     '--debug',
     `--workers=${workers}`,
@@ -155,6 +155,7 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
         exitCode,
         signal,
         stderr,
+        stdout,
         log: read(output ? `${path.basename(output, '.json')}.log` : newestInWorkDir('.log')) ?? '',
         output: outputText ? JSON.parse(outputText) : null
       });
@@ -395,10 +396,12 @@ describe('logging in', () => {
     const { email, password } = site.state.account;
 
     const run = await runDownloader({
+      credentials: 'credentials.json',
       answers: { 'Email:': `${email}\r`, 'Password:': `${password}\r`, 'Save credentials': 'y\r' }
     });
 
     assert.equal(run.exitCode, 0, run.log);
+    assert.ok(run.stdout.includes(`Save credentials to file '${fs.realpathSync(inWorkDir('credentials.json'))}'?`), run.stdout);
     assert.equal(fs.statSync(inWorkDir('credentials.json')).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(fs.readFileSync(inWorkDir('credentials.json'), 'utf8')), { email, password });
   });
