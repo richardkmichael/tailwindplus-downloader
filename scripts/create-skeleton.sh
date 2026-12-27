@@ -3,6 +3,13 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+if [[ -n "${LOCALAPPDATA:-}" ]]; then
+  data_home="$LOCALAPPDATA"
+else
+  data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+fi
+default_download="$data_home/tailwindplus-downloader/components.json"
+
 usage() {
   echo "Usage: $(basename "$0") [FILE]"
   echo ""
@@ -12,7 +19,8 @@ usage() {
   echo "Arguments:"
   echo "  FILE    Path to the components JSON file."
   echo "          Defaults to tailwindplus-components-YYYY-MM-DD-HHMMSS.json"
-  echo "          in the current directory."
+  echo "          in the current directory, then to the downloader's default,"
+  echo "          $default_download"
   echo ""
   echo "Output: tailwindplus-skeleton.json"
 }
@@ -33,6 +41,9 @@ else
   shopt -s nullglob
   inputs=(tailwindplus-components-????-??-??-??????.json)
   shopt -u nullglob
+  if (( ${#inputs[@]} == 0 )) && [[ -f "$default_download" ]]; then
+    inputs=("$default_download")
+  fi
   if (( ${#inputs[@]} == 0 )); then
     echo "error: no tailwindplus components file found" >&2
     exit 1

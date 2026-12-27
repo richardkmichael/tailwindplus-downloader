@@ -11,6 +11,7 @@
   "files": [
     "tailwindplus-downloader.js",
     "tailwindplus-diff.js",
+    "default-location.js",
     "scripts/create-skeleton.sh"
   ],
   "bin": {

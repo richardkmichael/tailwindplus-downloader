@@ -19,7 +19,13 @@ npx github:richardkmichael/tailwindplus-downloader#latest
 Takes about a minute. You will be prompted for TailwindPlus credentials; the session is saved
 automatically for re-use.
 
-Output is written to `tailwindplus-components-[TIMESTAMP].json` in the current directory.
+The components are saved in one place, whichever directory you run it from. To update them, run it
+again.
+
+| System       | Newest download                                          |
+| ------------ | -------------------------------------------------------- |
+| Mac or Linux | `~/.local/share/tailwindplus-downloader/components.json` |
+| Windows      | `%LOCALAPPDATA%\tailwindplus-downloader\components.json` |
 
 ## Setup
 
@@ -40,7 +46,8 @@ With a clone, in-repo commands are also available:
 
 ## Output
 
-Both JSON and directory output formats default to a timestamped destination.
+The JSON format is saved in a default location, and the directory format in a timestamped directory in
+the current one. `--output` saves either somewhere else.
 
 ### JSON (default)
 
@@ -49,10 +56,23 @@ Downloads all components to a single JSON file. See [Data Format](#data-format).
 Use with the [TailwindPlus MCP server](https://github.com/richardkmichael/mcp-tailwindplus), use the
 agent skill, or query directly with `jq`.
 
+With `--log`, the log of the last run is beside it as `components.log`.
+
+Until version 6, both files are also in the current directory, where earlier versions saved them, as
+`tailwindplus-components-[TIMESTAMP].json` and `.log`. If a script of yours reads them there, add
+`--output` to the script. The two names are for one file, so it uses disk space once, unless the
+directories are on different disks.
+
+A new download replaces `components.json`, and the one it replaces is kept beside it as
+`components-previous.json`, for the [diff tool](#diff). If some pages cannot be downloaded, the
+result is saved as `components-incomplete.json`, and the others stay as they are. On a Mac or Linux,
+`XDG_DATA_HOME` replaces `~/.local/share` if it is set.
+
 ```bash
-# → tailwindplus-components-[TIMESTAMP].json
+# → ~/.local/share/tailwindplus-downloader/components.json
 npx github:richardkmichael/tailwindplus-downloader#latest
 
+# → ./twp.json
 npx github:richardkmichael/tailwindplus-downloader#latest --output ./twp.json
 ```
 
@@ -200,7 +220,7 @@ format against another. The diff tool is helpful because TailwindPlus undergoes 
 which there is no changelog.
 
 ```bash
-# Compare two most recent downloads automatically (assumes default filename)
+# Compare the newest download with the previous one
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff
 
 # Compare specific files
@@ -212,6 +232,10 @@ npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff 
 # Help
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --help
 ```
+
+Without file names, it compares the two downloads in the [default location](#json-default). If the
+current directory has two or more named `tailwindplus-components-[TIMESTAMP].json`, it compares the
+two newest of those instead.
 
 It prints each component that changed, was added or was removed, and each product or subcategory
 description that changed, then a summary.  Changed code is written to `diffs/`, one file for each

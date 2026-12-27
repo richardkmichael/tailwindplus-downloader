@@ -16,7 +16,8 @@ allowed-tools: Glob, Read, Bash(jq *)
 Use `Glob` to detect which format is available:
 
 - Directory format: `tailwindplus-components-????-??-??-??????/metadata.json`
-- JSON format: `tailwindplus-components-????-??-??-??????.json`
+- JSON format: `~/.local/share/tailwindplus-downloader/components.json`, or
+  `%LOCALAPPDATA%\tailwindplus-downloader\components.json` on Windows
 
 Either may use a custom name if `--output` was specified during download.
 

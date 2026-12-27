@@ -1,10 +1,15 @@
-// Unit tests for the diff tool's pure logic: no files read, no subprocess spawned, so these run in
+// Unit tests for the diff tool's pure logic: no downloads read, no subprocess spawned, so these run in
 // milliseconds alongside the downloader's unit tests and gate the slow smoke suite.
 //
 // Run with `node --test test/`, or through `npm test` which runs these first.
 
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { defaultDownloads } from '../default-location.js';
 
 import {
   parseFormat,
@@ -199,6 +204,24 @@ describe('parseArgs', () => {
   });
 });
 
+// Runs a function with the default location in an empty folder.
+function withDataHome(callback) {
+  const name = process.platform === 'win32' ? 'LOCALAPPDATA' : 'XDG_DATA_HOME';
+  const saved = process.env[name];
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'twp-diff-'));
+  process.env[name] = directory;
+  try {
+    callback();
+  } finally {
+    if (saved === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = saved;
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 describe('chooseFiles', () => {
   const [july, october, december] = ['2026-07-11-085304', '2026-10-29-174026', '2026-12-27-123901']
     .map(date => `tailwindplus-components-${date}.json`);
@@ -225,8 +248,21 @@ describe('chooseFiles', () => {
   });
 
   test('needs two downloads when neither is named', () => {
-    assert.throws(() => chooseFiles([december], {}), new RegExp(`Downloads found: ${december}`));
-    assert.throws(() => chooseFiles([], {}), /Downloads found: none/);
+    withDataHome(() => {
+      assert.throws(() => chooseFiles([december], {}), /not two downloads to compare/);
+      assert.throws(() => chooseFiles([], {}), /not two downloads to compare/);
+    });
+  });
+
+  test('takes the downloads in the default location when there are not two here', () => {
+    withDataHome(() => {
+      const { previous, current } = defaultDownloads();
+      fs.mkdirSync(path.dirname(current), { recursive: true });
+      fs.writeFileSync(current, '');
+      fs.writeFileSync(previous, '');
+      assert.deepEqual(chooseFiles([december], {}), { oldFile: previous, newFile: current });
+      assert.deepEqual(chooseFiles(here, {}), { oldFile: october, newFile: december });
+    });
   });
 
   test('uses the files that are named', () => {

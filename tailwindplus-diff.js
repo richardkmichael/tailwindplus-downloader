@@ -17,6 +17,7 @@ import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
+import { defaultDownloads } from './default-location.js';
 
 // Configuration
 const DIFF_DIR = 'diffs';
@@ -274,6 +275,9 @@ function parseArgs(args = hideBin(process.argv)) {
 /**
  * Choose the two files to compare: those named, or the most recent downloads for a side that is not
  *
+ * With neither named, two dated downloads in the working directory come before the ones in the default
+ * location.
+ *
  * @param {string[]} fileNames - Names of the files in the working directory
  * @param {Object} options - Parsed command line options
  * @returns {{oldFile: string, newFile: string}} Files to compare
@@ -296,10 +300,16 @@ function chooseFiles(fileNames, { file, oldFile, newFile }) {
     'Name both files with --old-file and --new-file.');
 
   if (!oldFile && !newFile) {
-    if (downloads.length < 2) {
-      throw noneFor('to compare the newest one with');
+    if (downloads.length >= 2) {
+      return { oldFile: downloads.at(-2), newFile: downloads.at(-1) };
     }
-    return { oldFile: downloads.at(-2), newFile: downloads.at(-1) };
+    const { previous, current } = defaultDownloads();
+    if (fs.existsSync(previous) && fs.existsSync(current)) {
+      return { oldFile: previous, newFile: current };
+    }
+    throw new DiffError(
+      `There are not two downloads to compare: ${previous} and ${current}.  ` +
+      'Download again when the components have changed, or name both files with --old-file and --new-file.');
   }
 
   // A named file that holds a date is compared with the nearest that is older, or the newest that

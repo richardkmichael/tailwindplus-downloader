@@ -8,6 +8,7 @@ import { inspect } from 'util';
 import { read } from 'read';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
+import { defaultDownloads } from './default-location.js';
 import packageJson from './package.json' with { type: 'json' };
 
 // ===================================================================================
@@ -1220,6 +1221,9 @@ class TailwindPlusDownloader {
     // Set when the output directory holds an earlier download that is to be overwritten.
     this.replaceOutputDir = false;
 
+    // Set when the download is also in the current directory, where it was saved before v5.
+    this.inCurrentDirectory = false;
+
     this.urls = [];
     this.urlCount = 0;
     this.jobQueue = [];
@@ -1674,6 +1678,9 @@ class TailwindPlusDownloader {
   }
 
   async _checkOutputExists() {
+    // Replaced without asking, because the previous download is kept.
+    if (this.options.keepPrevious) return;
+
     const output = this.options.output;
     const isDir = this.options.outputFormat === 'dir';
     const kind = isDir ? 'directory' : 'file';
@@ -1967,7 +1974,7 @@ class TailwindPlusDownloader {
       this.logger.info(`Short test mode: Limiting to 2 URLs.`);
     }
 
-    this.logger.info(`Starting download to ${this.options.output} with ${this.options.workers} workers`);
+    this.logger.info(`Starting download to ${this.options.keepPrevious ? CONFIG.output : this.options.output} with ${this.options.workers} workers`);
   }
 
   /**
@@ -2288,6 +2295,10 @@ class TailwindPlusDownloader {
   }
 
   _processResultsAndWriteOutput() {
+    if (this.options.keepPrevious && this.failedUrls.length > 0) {
+      // A complete download is worth more than a newer one with pages missing.
+      this.options.output = defaultDownloads().incomplete;
+    }
     const outputFile = this.options.output;
     const metadata = this._buildMetadata();
 
@@ -2300,7 +2311,84 @@ class TailwindPlusDownloader {
     this.logger.debug(`Writing output file: ${outputFile}`);
     // Unfortunately, using a replacer prevents V8's 2x fast-path serialization.
     // See: `Limitations`, https://v8.dev/blog/json-stringify
-    fs.writeFileSync(outputFile, JSON.stringify(outputData, sortedObjects, 2));
+    const content = JSON.stringify(outputData, sortedObjects, 2);
+    if (this.options.keepPrevious) {
+      this._replaceDefaultDownload(outputFile, content);
+      this.inCurrentDirectory = this._saveInCurrentDirectory(outputFile, CONFIG.output);
+    } else {
+      fs.writeFileSync(outputFile, content);
+    }
+  }
+
+  /**
+   * Writes a download to the default location, keeping the one it replaces for comparison.  It is
+   * renamed into place, because another program may read the file at any time.
+   */
+  _replaceDefaultDownload(outputFile, content) {
+    const { current, previous } = defaultDownloads();
+    const temporaryPath = `${outputFile}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporaryPath, content);
+      if (outputFile === current && fs.existsSync(current)) {
+        fs.renameSync(current, previous);
+      }
+      fs.renameSync(temporaryPath, outputFile);
+    } catch (error) {
+      fs.rmSync(temporaryPath, { force: true });
+      throw error;
+    }
+  }
+
+  /**
+   * Adds the dated name in the current directory that was a file's only default before v5, for
+   * scripts that read it there.  To be removed in v6, with `_showMoveNotice`.
+   *
+   * @returns {boolean} Whether it was saved
+   */
+  _saveInCurrentDirectory(file, name) {
+    try {
+      // A name left by a run in the same second is removed first, since copying to it would
+      // overwrite the download it is linked to.
+      fs.rmSync(name, { force: true });
+      try {
+        // A second name for the same file, which takes no space.
+        fs.linkSync(file, name);
+      } catch {
+        // On another disk, or one without hard links.
+        fs.copyFileSync(file, name);
+      }
+      return true;
+    } catch (error) {
+      // Not through the logger, which has closed when this saves its log.
+      process.stderr.write(`Could not save ${name} in the current directory: ${error.message}\n`);
+      return false;
+    }
+  }
+
+  /**
+   * Tells where else the files of a run without --output were saved, and that it will be the only
+   * place from v6.
+   */
+  _showMoveNotice() {
+    const files = [this.options.output];
+    let saved = 'components';
+    if (this.options.log === defaultDownloads().log) {
+      files.push(this.options.log);
+      saved = 'components and log';
+    }
+    const lines = [
+      'NOTICE: The default file locations will change in v6.',
+      `The ${saved} have also been saved to:`,
+      ...files.map(file => `  ${file}`),
+      'From v6, they will be saved only there, not in the current directory.',
+      '(Use --output to save to a different path.)'
+    ];
+
+    // Shown even when --log sends the other messages to a file, and without their prefixes.
+    process.stderr.write(`\n${lines.join('\n')}\n`);
+    if (this.options.log) {
+      lines.forEach(line => this.logger.warn(line));
+    }
   }
 
   _processResultsAndWriteDirectory() {
@@ -2351,7 +2439,7 @@ class TailwindPlusDownloader {
         savedMessage = `Download complete! Components saved to directory ${this.options.output}`;
       } else {
         const sizeKB = Math.round(fs.statSync(this.options.output).size / 1024);
-        savedMessage = `Download complete! Components saved to ${this.options.output} (${sizeKB} KB)`;
+        savedMessage = `Download complete! Components saved to ${this.inCurrentDirectory ? CONFIG.output : this.options.output} (${sizeKB} KB)`;
       }
 
       const messageLines = [
@@ -2362,6 +2450,10 @@ class TailwindPlusDownloader {
       ];
 
       messageLines.forEach(line => this.logger.info(line));
+
+      if (this.inCurrentDirectory) {
+        this._showMoveNotice();
+      }
     } else {
       this.logger.info(`Download completed in ${durationSec}s. Discovered ${this.urlCount} URLs with ${this.componentCount} total components.`);
     }
@@ -2381,7 +2473,12 @@ class TailwindPlusDownloader {
       this._showStopMessage();
     }
 
+    const logInDefaultLocation = this.options.keepPrevious && this.options.log === defaultDownloads().log;
     await this.baseLogger.close();
+
+    if (logInDefaultLocation) {
+      this._saveInCurrentDirectory(this.options.log, CONFIG.output.replace(/\.json$/, '.log'));
+    }
   }
 }
 
@@ -2538,7 +2635,7 @@ function parseArgs() {
     .option('output', {
       type: 'string',
       requiresArg: true,
-      describe: `Path to save downloaded components. For --output-format=json (default): ${CONFIG.outputBase}-[TIMESTAMP].json. For --output-format=dir: ${CONFIG.outputBase}-[TIMESTAMP]/`
+      describe: `Path to save downloaded components. For --output-format=json (default): ${defaultDownloads().current}, keeping the previous download beside it, and until v6 also ${CONFIG.outputBase}-[TIMESTAMP].json. For --output-format=dir: ${CONFIG.outputBase}-[TIMESTAMP]/`
     })
     .option('workers', {
       type: 'number',
@@ -2662,14 +2759,22 @@ async function main() {
 
   // Derive output path default based on format when not explicitly specified
   if (!options.output) {
-    options.output = options.outputFormat === 'dir'
-      ? `${CONFIG.outputBase}-${CONFIG.version}`
-      : CONFIG.output;
+    if (options.outputFormat === 'dir') {
+      options.output = `${CONFIG.outputBase}-${CONFIG.version}`;
+    } else if (options.debugShortTest || options.debugUrlFile) {
+      // Only some of the components, which must not replace a whole download.
+      options.output = CONFIG.output;
+    } else {
+      options.output = defaultDownloads().current;
+      options.keepPrevious = true;
+    }
   }
 
   // Derive log filename if --log is used as a flag
   if (options.log === true) {
-    if (options.output.endsWith('.json')) {
+    if (options.keepPrevious) {
+      options.log = defaultDownloads().log;
+    } else if (options.output.endsWith('.json')) {
       options.log = options.output.replace(/\.json$/, '.log');
     } else {
       options.log = options.output + '.log';
@@ -2685,6 +2790,14 @@ async function main() {
     const withUnset = (key, value) => (value === undefined ? null : value);
     process.stdout.write(`${JSON.stringify({ constants: CONFIG, options }, withUnset, 2)}\n`);
     return;
+  }
+
+  if (options.keepPrevious) {
+    fs.mkdirSync(path.dirname(options.output), { recursive: true, mode: 0o700 });
+    if (options.log === defaultDownloads().log) {
+      // Opening the last run's log would empty it under its name in the current directory too.
+      fs.rmSync(options.log, { force: true });
+    }
   }
 
   const downloader = new TailwindPlusDownloader(options);
