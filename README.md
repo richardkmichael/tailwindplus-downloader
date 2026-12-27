@@ -12,6 +12,12 @@ Download to a single JSON file (default) or directory tree of components, for mu
 
 ## Quick start
 
+For use with the [TailwindPlus MCP server](https://github.com/richardkmichael/mcp-tailwindplus), run
+the command from the [download page](https://richardkmichael.github.io/tailwindplus-downloader/). It
+needs no Node.js, and saves the components where the server looks for them.
+
+Otherwise, with Node.js:
+
 ```bash
 npx github:richardkmichael/tailwindplus-downloader#latest
 ```
