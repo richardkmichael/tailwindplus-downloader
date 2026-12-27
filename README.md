@@ -12,6 +12,12 @@ Download to a single JSON file (default) or directory tree of components, for mu
 
 ## Quick start
 
+For use with the [TailwindPlus MCP server](https://github.com/richardkmichael/mcp-tailwindplus), run
+the command from the [download page](https://richardkmichael.github.io/tailwindplus-downloader/). It
+needs no Node.js, and saves the components where the server looks for them.
+
+Otherwise, with Node.js:
+
 ```bash
 npx github:richardkmichael/tailwindplus-downloader#latest
 ```
@@ -176,6 +182,9 @@ npx github:richardkmichael/tailwindplus-downloader#latest --output=./twp --overw
 # Custom credentials or session file
 npx github:richardkmichael/tailwindplus-downloader#latest --credentials ./my-credentials.json
 npx github:richardkmichael/tailwindplus-downloader#latest --session ./my-session.json
+
+# Never offer to save credentials entered at the prompt
+npx github:richardkmichael/tailwindplus-downloader#latest --no-save-credentials
 
 # Times to retry a page that fails to download (default 3)
 npx github:richardkmichael/tailwindplus-downloader#latest --retries 5

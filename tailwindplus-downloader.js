@@ -1476,7 +1476,8 @@ class TailwindPlusDownloader {
    * Performs complete login flow for TailwindPlus authentication.
    * Obtains credentials, submits the login form, verifies the new session and saves it.
    * If the credentials do not work (typo, password change, etc.) they are prompted for again.
-   * If the user provided credentials via a prompt, offer to save (update) the credentials file.
+   * If the user provided credentials via a prompt, offer to save (update) the credentials file,
+   * unless --no-save-credentials was given.
    * Storing credentials is a convenience, and not required.
    *
    * @param {Object} [options] - Login options
@@ -1525,7 +1526,7 @@ class TailwindPlusDownloader {
     }
 
     // Only save if credentials came from user input (never when silently re-authenticating)
-    if (offerSave && credentials.source === CREDENTIAL_SOURCES.prompt) {
+    if (offerSave && this.options.saveCredentials && credentials.source === CREDENTIAL_SOURCES.prompt) {
       await this._trySaveCredentials(credentials);
     }
   }
@@ -1711,7 +1712,7 @@ class TailwindPlusDownloader {
   async _trySaveCredentials(credentials) {
     if (!process.stdin.isTTY) return;
 
-    const save = await this._prompt({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
+    const save = await this._prompt({ prompt: `\nSave credentials to file '${path.resolve(this.credentials)}'? (WARNING: Security risk) [y/N]: ` });
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
       try {
@@ -2568,6 +2569,11 @@ function parseArgs() {
       requiresArg: true,
       default: CONFIG.credentials,
       describe: 'Path to credentials file (optional)'
+    })
+    .option('save-credentials', {
+      type: 'boolean',
+      default: true,
+      describe: 'Offer to save credentials entered at the prompt. Use --no-save-credentials to never ask.'
     })
     .option('log', {
       describe: 'Path to log file (optional). If without a path, defaults to the output filename with a .log extension.'

@@ -40,7 +40,7 @@ jobs:
 
       - run: npm run lint
 
-      - run: shellcheck test/smoke-test.sh
+      - run: shellcheck test/smoke-test.sh site/install.sh
 
   test:
     runs-on: ubuntu-latest
@@ -56,3 +56,56 @@ jobs:
       - run: npm ci --ignore-scripts
 
       - run: npm test
+
+  # Runs the scripts of the download page against the stand-in for the site.  They have a
+  # credentials file, so they do not ask for a login.
+  install-scripts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      TAILWINDPLUS_DOWNLOADER_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+      CREDENTIALS: '{"email": "user@example.com", "password": "correct horse"}'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - if: runner.os != 'Windows'
+        run: |
+          data="${XDG_DATA_HOME:-$HOME/.local/share}/mcp-tailwindplus"
+          mkdir -p "$data"
+          echo "$CREDENTIALS" > "$data/.tailwindplus-downloader-credentials.json"
+          node test/integration/serve-fake-site.js > site-url &
+          until [ -s site-url ]; do sleep 0.2; done
+          TAILWINDPLUS_BASE_URL="$(cat site-url)"
+          export TAILWINDPLUS_BASE_URL
+          # The script requires a terminal, which `script` provides.
+          if [ "$RUNNER_OS" = macOS ]; then
+            script -q /dev/null sh -c 'cat site/install.sh | sh'
+          else
+            script -qec 'cat site/install.sh | sh' /dev/null
+          fi
+          node -e 'const d = JSON.parse(fs.readFileSync(process.argv[1])); if (d.component_count !== 4) process.exit(1)' "$data/components.json"
+
+      # Windows PowerShell 5.1, which Windows includes, and the newer PowerShell.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $data = "$env:LOCALAPPDATA\mcp-tailwindplus"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          Set-Content "$data\.tailwindplus-downloader-credentials.json" $env:CREDENTIALS
+          Start-Process node 'test/integration/serve-fake-site.js' -RedirectStandardOutput site-url -NoNewWindow
+          while (-not (Get-Content site-url -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 200 }
+          $env:TAILWINDPLUS_BASE_URL = (Get-Content site-url).Trim()
+          foreach ($shell in 'powershell', 'pwsh') {
+            & $shell -NoProfile -Command "Get-Content -Raw site/install.ps1 | iex"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            if ((Get-Content -Raw "$data\components.json" | ConvertFrom-Json).component_count -ne 4) { exit 1 }
+            Remove-Item "$data\components.json"
+          }

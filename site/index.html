@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TailwindPlus Downloader</title>
+<meta name="description" content="Download your TailwindPlus components for use with Claude and other AI tools.">
+<style>
+  :root { color-scheme: light dark; --text: #1e293b; --muted: #64748b; --page: #fff; --code: #f1f5f9; --line: #cbd5e1; }
+  @media (prefers-color-scheme: dark) {
+    :root { --text: #e2e8f0; --muted: #94a3b8; --page: #0f172a; --code: #1e293b; --line: #475569; }
+  }
+  body { max-width: 50rem; margin: 0 auto; padding: 4rem 1.5rem; background: var(--page); color: var(--text); font: 1rem/1.6 system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 1.75rem; line-height: 1.2; }
+  h2 { margin: 2rem 0 .5rem; font-size: 1rem; }
+  .command { display: flex; border: 1px solid var(--line); border-radius: .5rem; background: var(--code); overflow: hidden; }
+  pre { flex: 1; margin: 0; padding: .75rem 1rem; overflow-x: auto; font-size: .8125rem; }
+  button { border: 0; border-left: 1px solid var(--line); padding: 0 1rem; background: none; color: inherit; font: inherit; font-size: .875rem; cursor: pointer; }
+  button:focus-visible { outline: 2px solid; outline-offset: -4px; }
+  footer { margin-top: 3rem; color: var(--muted); font-size: .875rem; }
+  a { color: inherit; }
+</style>
+</head>
+<body>
+<h1>TailwindPlus Downloader</h1>
+<p>Download your TailwindPlus components for use with Claude and other AI tools. Paste the command for your computer, and log in with your TailwindPlus account when it asks.</p>
+
+<section id="unix">
+<h2>Mac or Linux, in Terminal</h2>
+<div class="command"><pre><code>curl -fsSL https://richardkmichael.github.io/tailwindplus-downloader/install.sh | sh</code></pre></div>
+</section>
+
+<section id="windows">
+<h2>Windows, in PowerShell</h2>
+<div class="command"><pre><code>irm https://richardkmichael.github.io/tailwindplus-downloader/install.ps1 | iex</code></pre></div>
+</section>
+
+<p>Run it again to update your components. Your login is sent only to TailwindPlus. You can read the <a href="https://github.com/richardkmichael/tailwindplus-downloader/tree/development/site">scripts</a> first.</p>
+<p>To use the components in Claude, add the <a href="https://github.com/richardkmichael/mcp-tailwindplus">TailwindPlus MCP server</a>.</p>
+
+<footer><a href="https://github.com/richardkmichael/tailwindplus-downloader">Source and documentation</a>. This project is not affiliated with Tailwind Labs.</footer>
+
+<script>
+  // Show the visitor's own system first.
+  if (/Windows/.test(navigator.userAgent)) {
+    document.getElementById('unix').before(document.getElementById('windows'));
+  }
+  for (const box of document.querySelectorAll('.command')) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Copy';
+    button.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(box.querySelector('code').textContent);
+      button.textContent = 'Copied';
+      setTimeout(() => { button.textContent = 'Copy'; }, 2000);
+    });
+    box.append(button);
+  }
+</script>
+</body>
+</html>
