@@ -1112,6 +1112,7 @@ class TailwindPlusDownloader {
           page: this.mainPage,
           email: credentials.email,
           password: credentials.password,
+          source: credentials.source,
           successUrl: CONFIG.urls.plus
         });
 
@@ -1231,6 +1232,7 @@ class TailwindPlusDownloader {
    * @param {Page} params.page - Playwright page instance
    * @param {string} params.email - User email for login
    * @param {string} params.password - User password for login
+   * @param {string} params.source - Where the credentials came from
    * @param {string} params.successUrl - URL to expect after successful login
    * @param {string} [params.formSelector='form'] - CSS selector for login form
    * @param {number} [params.timeout=15000] - Timeout in milliseconds for login attempt
@@ -1238,7 +1240,7 @@ class TailwindPlusDownloader {
    * @throws {DownloaderError} When the form is missing or refused, or the login does not complete
    *   within the timeout
    */
-  async _resilientLogin({ page, email, password, successUrl, formSelector = 'form', timeout = 15000 }) {
+  async _resilientLogin({ page, email, password, source, successUrl, formSelector = 'form', timeout = 15000 }) {
     const startTime = Date.now();
     const loginPath = new URL(CONFIG.urls.login).pathname;
     const emailInput = page.getByRole('textbox', { name: 'Email' });
@@ -1249,6 +1251,13 @@ class TailwindPlusDownloader {
       try {
         await emailInput.fill(email);
         await passwordInput.fill(password);
+
+        // Read back from the page, which is known to clear or replace what was filled in.  The
+        // values are redacted everywhere, so this is what shows that the right ones are in use.
+        const compare = (actual, expected) => (actual === expected ? 'matches' : 'DIFFERS from');
+        const emailResult = compare(await emailInput.inputValue(), email);
+        const passwordResult = compare(await passwordInput.inputValue(), password);
+        this.logger.debug(`Login form: email ${emailResult} ${source}, password ${passwordResult} ${source}`);
       } catch {
         // Playwright's error is dropped, not repeated: it quotes the text being filled in, which
         // would put the password in the log.

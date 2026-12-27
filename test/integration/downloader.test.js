@@ -445,6 +445,27 @@ describe('redacting secrets', () => {
     assert.ok(!run.log.includes(password));
   });
 
+  browserTest('the log says that the login form holds the credentials that were loaded', async () => {
+    writeCredentials();
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /Login form: email matches credentials file, password matches credentials file/);
+  });
+
+  browserTest('the log says when the login form holds something else, without showing either value', async () => {
+    writeCredentials();
+    site.state.loginPageScript = 'form.password.addEventListener("input", () => { form.password.value = "altered"; })';
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login form: email matches credentials file, password DIFFERS from credentials file/);
+    assert.ok(!(run.log + run.stderr).includes(site.state.account.password));
+    assert.doesNotMatch(run.log + run.stderr, /altered/);
+  });
+
   test('a session cookie is replaced wherever it is logged', async () => {
     const cookies = site.state.createLoggedInSession();
     writeSession(cookies);
