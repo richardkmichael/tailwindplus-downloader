@@ -9,8 +9,8 @@
 
 ## The TailwindPlus Site
 
-How the site itself behaves — where the page data lives, how a format change is made, why no browser
-is needed to read, session cookies, URL structure — is written up in
+How the site itself behaves — where the page data lives, how a format change is made, how logging in
+works, session cookies, URL structure — is written up in
 [docs/TAILWINDPLUS_ARCHITECTURE.md](docs/TAILWINDPLUS_ARCHITECTURE.md).  Read it before changing how
 the downloader reads the site, and when a download breaks in a way the logs do not explain.
 
@@ -23,8 +23,10 @@ It describes the site, not the downloader, so it stays accurate as the downloade
 
 ## Unit Tests
 
-Cover the pure logic — entity decoding, page-data parsing, format selection, sorting, and the diff
-tool's comparison logic.  No network, and they finish in under a second, so reach for these first:
+Cover the pure logic — entity decoding, page-data parsing, format selection, sorting, cookie
+handling, the session file, the HTTP client against a loopback server, and the diff tool's
+comparison logic.  No network beyond loopback, and they finish in about a second, so reach for these
+first:
 
 ```bash
 npm run test:unit    # unit tests only
@@ -35,14 +37,15 @@ npm test             # unit tests, then the integration tests, then the smoke su
 
 Run the whole downloader against a local stand-in for the site, `test/integration/fake-site.js`:
 logging in, sessions, re-authentication, interrupts and failed requests.  They need no account and
-no network beyond loopback, and take about a minute.
+no network beyond loopback, and take about 15 seconds.
 
 ```bash
 npm run test:integration
 ```
 
-A test that logs in drives Chromium and is skipped where it is not installed, so check the skipped
-count.  `npx playwright install chromium` installs it.
+`TAILWINDPLUS_BASE_URL` points the downloader at the stand-in.  When the site changes in a way the
+downloader has to follow, change the stand-in to match, so these tests keep describing the real
+site.
 
 ## Smoke Tests
 
@@ -67,20 +70,8 @@ bash test/smoke-test.sh "JSON"                     # all JSON output tests
 bash test/smoke-test.sh "non-TTY"                  # just the non-TTY abort tests
 ```
 
-To generate a Playwright trace for a specific failing test, combine `--trace` with a filter (a filter is required — tracing a full run is not allowed):
-
-```bash
-bash test/smoke-test.sh --trace "dir: output with --log"
-```
-
-Trace files land in `<output-basename>.traces/` in the repo root.  Every smoke test writes to `output.json` or `output/`, so a traced run puts them in `output.traces/`.  WARNING: traces contain login credentials and session tokens in plaintext — never commit or share them.
-
-A trace covers the login flow only.  A browser is launched just for the login form; the downloads
-run over Playwright's `APIRequestContext`, which tracing does not capture.  Trace a login or
-session failure — for a failed download, read the `--log` file instead.
-
-In the trace viewer, turn on absolute timestamps for both actions and network requests so they can
-be lined up against a `--log` file.
+To debug a login or session failure, run with `--log --debug`.  The log records each step of the
+login, with its HTTP status and redirect target, and never the credentials or cookie values.
 
 Each test is self-contained in its own numbered subdirectory under `run.PID/` (e.g. `01-json-basic/`, `05-dir-exists-aborts/`).  Each test sets up its own preconditions and writes output to `output.json` or `output/` within its subdir.  Passing tests are cleaned up automatically; only failing test subdirs remain for inspection.  Check the relevant `output.log` file when a test fails.
 

@@ -8,6 +8,7 @@ diffs/
 credentials.json
 .tailwindplus-downloader-credentials.json
 .tailwindplus-downloader-session.json
+.tailwindplus-downloader-session.json.*.tmp
 
 test/smoke-test-run/
 test/smoke-test-runs/

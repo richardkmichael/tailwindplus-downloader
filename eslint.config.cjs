@@ -29,10 +29,10 @@ module.exports = [
     files: ["**/*.js"],
     ...js.configs.recommended,
     rules: {
-      // Rules specific to web scraping with Playwright
+      // Rules specific to web scraping
       "no-console": "off", // Allow console for scraping output
       "no-return-await": "off", // Helpful for async/await handling
-      "no-await-in-loop": "off", // Playwright often needs these
+      "no-await-in-loop": "off", // Requests are often sequential by design
 
       // Enforce proper async/await usage
       "require-await": "error",

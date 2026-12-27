@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { chromium, request } from 'playwright';
 import fs from 'fs';
+import { isIP, setDefaultAutoSelectFamilyAttemptTimeout } from 'net';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import { inspect } from 'util';
@@ -68,7 +68,7 @@ const INCOMPLETE_EXIT_CODE = 1;
 const MIN_SECRET_LENGTH = 4;
 const MIN_COOKIE_SECRET_LENGTH = 16;
 
-// Request headers that carry the session, as Playwright lists them in an error's call log.  They are
+// Request headers that carry the session, as an error or a dumped request may list them.  They are
 // redacted by name because the site can replace their values at any response.
 const SESSION_HEADERS = /\b((?:set-)?cookie|x-xsrf-token): \S[^\n]*/gi;
 
@@ -83,6 +83,7 @@ class Redactor {
   constructor() {
     this._labels = new Map();
     this._pattern = null;
+    this._loaded = null;
   }
 
   /**
@@ -91,8 +92,22 @@ class Redactor {
    * @param {{email: string, password: string, source: string}} credentials - Loaded credentials
    */
   addCredentials({ email, password, source }) {
+    this._loaded = { email, password, source };
     this._add(email, `[REDACTED email, matches ${source}]`, MIN_SECRET_LENGTH);
     this._add(password, `[REDACTED password, matches ${source}]`, MIN_SECRET_LENGTH);
+  }
+
+  /**
+   * Compares credentials about to be used with the ones loaded, showing neither.
+   *
+   * @param {{email: string, password: string}} used - Credentials about to be used
+   * @returns {string} Whether each one matches, for the log
+   */
+  compareCredentials(used) {
+    const { source, ...loaded } = this._loaded;
+    return Object.entries(loaded)
+      .map(([field, value]) => `${field} ${used[field] === value ? 'matches' : 'DIFFERS from'} ${source}`)
+      .join(', ');
   }
 
   /**
@@ -308,43 +323,586 @@ class Format {
 
 // ===================================================================================
 //
-//  Top-Level Helper Functions
+//  HTTP Client and Cookie Jar
 //
 // ===================================================================================
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+// Redirects followed for one GET before it fails.  A guard against a redirect loop; the site
+// itself redirects at most once.
+const MAX_REDIRECTS = 10;
+
+// Sentinel `expires` for a cookie that lasts until the session ends, as in Playwright's
+// storageState format, which the session file keeps.
+const SESSION_COOKIE_EXPIRES = -1;
+
 /**
- * Starts Playwright tracing with standard configuration
+ * Reports whether a host is within a cookie domain (RFC 6265 §5.1.3): the domain itself, or a
+ * subdomain of it.  An IP address matches only itself.
  *
- * @param {BrowserContext} context - The browser context to start tracing on
- * @param {string} name - Name for the trace file
- * @param {string} title - Title to show in Trace Viewer
+ * @param {string} host - Lower-case request host
+ * @param {string} domain - Lower-case cookie domain, without a leading dot
+ * @returns {boolean} True when cookies for the domain may be sent to the host
  */
-async function startTracing(context, name, title) {
-  await context.tracing.start({
-    name,
-    title,
-    snapshots: true,
-    screenshots: true,
-    sources: true
-  });
+function domainMatches(host, domain) {
+  if (host === domain) {
+    return true;
+  }
+  return isIP(host) === 0 && host.endsWith(`.${domain}`);
 }
 
 /**
- * Stops Playwright tracing and saves to ZIP file with error handling
+ * Reports whether a request path is within a cookie path (RFC 6265 §5.1.4).
  *
- * @param {BrowserContext} context - The browser context with active tracing
- * @param {string} tracesDir - Directory to save trace ZIP files
- * @param {string} identifier - Trace file identifier (becomes {identifier}.zip)
+ * @param {string} requestPath - Path of the request URL
+ * @param {string} cookiePath - Path the cookie is scoped to
+ * @returns {boolean} True when the cookie may be sent for the path
  */
-async function stopTracing(context, tracesDir, identifier) {
-  try {
-    const traceFile = path.join(tracesDir, `${identifier}.zip`);
-    await context.tracing.stop({ path: traceFile });
-  } catch (error) {
-    // Don't throw - this is called during cleanup and shouldn't break the flow
-    console.error('Warning: Failed to stop trace:', redactor.redact(error.message));
+function pathMatches(requestPath, cookiePath) {
+  if (requestPath === cookiePath) {
+    return true;
+  }
+  return requestPath.startsWith(cookiePath) &&
+    (cookiePath.endsWith('/') || requestPath[cookiePath.length] === '/');
+}
+
+/**
+ * The path a cookie is scoped to when it sets none (RFC 6265 §5.1.4): the request path up to,
+ * but not including, its last slash.
+ *
+ * @param {string} requestPath - Path of the URL that set the cookie
+ * @returns {string} Default cookie path
+ */
+function defaultCookiePath(requestPath) {
+  const lastSlash = requestPath.lastIndexOf('/');
+  return lastSlash <= 0 ? '/' : requestPath.slice(0, lastSlash);
+}
+
+/**
+ * Reports whether a URL may carry `Secure` cookies.  Loopback hosts count as secure, as they do
+ * in browsers, so a local test server can set cookies exactly as the site does.
+ *
+ * @param {URL} url - Request URL
+ * @returns {boolean} True for https, and for http to a loopback host
+ */
+function isSecureContext(url) {
+  if (url.protocol === 'https:') {
+    return true;
+  }
+  return ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
+/**
+ * Reads a Set-Cookie header's attributes into a map keyed by lower-case name.  A repeated
+ * attribute takes its last value, as RFC 6265 §5.3 has the cookie store use the last one.
+ *
+ * @param {string[]} attributes - The header's `;`-separated parts after the name and value
+ * @returns {Map<string, string>} Attribute values; an attribute with no `=` maps to ''
+ */
+function readCookieAttributes(attributes) {
+  const values = new Map();
+  for (const attribute of attributes) {
+    const equals = attribute.indexOf('=');
+    const key = (equals === -1 ? attribute : attribute.slice(0, equals)).trim().toLowerCase();
+    values.set(key, equals === -1 ? '' : attribute.slice(equals + 1).trim());
+  }
+  return values;
+}
+
+/**
+ * The domain a cookie is stored under, in the session file's notation: the bare host for a
+ * host-only cookie, and a leading dot for a Domain attribute, which also covers subdomains.
+ *
+ * @param {string|undefined} domainAttribute - The Domain attribute, when present
+ * @param {string} host - Lower-case host that set the cookie
+ * @returns {string|null} Stored domain, or null when the host may not set cookies for the domain
+ */
+function cookieDomain(domainAttribute, host) {
+  const domain = (domainAttribute ?? '').replace(/^\./, '').toLowerCase();
+  if (!domain) {
+    return host;
+  }
+
+  // A dotless domain other than the host itself would be a top-level domain, such as `com`.
+  if (!domainMatches(host, domain) || (!domain.includes('.') && domain !== host)) {
+    return null;
+  }
+
+  return `.${domain}`;
+}
+
+/**
+ * When a cookie expires, in seconds since the epoch.  Max-Age takes precedence over Expires, and
+ * a lifetime that has already ended yields 0, which the jar treats as a deletion.  The site
+ * deletes cookies that way, with `Max-Age=0`.
+ *
+ * @param {string|undefined} maxAge - The Max-Age attribute, when present
+ * @param {string|undefined} expires - The Expires attribute, when present
+ * @param {number} now - Current time in milliseconds
+ * @returns {number} Expiry in seconds, or the session sentinel when neither attribute is usable
+ */
+function cookieExpires(maxAge, expires, now) {
+  if (maxAge !== undefined && /^-?\d+$/.test(maxAge)) {
+    const seconds = Number(maxAge);
+    return seconds <= 0 ? 0 : Math.floor(now / 1000) + seconds;
+  }
+
+  const expiresAt = expires === undefined ? NaN : Date.parse(expires);
+  if (!Number.isNaN(expiresAt)) {
+    // Clamped at zero, so a date before 1970 can never read as the session sentinel.
+    return Math.max(0, Math.floor(expiresAt / 1000));
+  }
+
+  return SESSION_COOKIE_EXPIRES;
+}
+
+/**
+ * Parses one Set-Cookie header into a cookie record, in the shape the session file stores.
+ *
+ * Implements the parts of RFC 6265 §5.2 the site relies on: Domain, Path, Expires, Max-Age,
+ * Secure, HttpOnly and SameSite.
+ *
+ * @param {string} header - Set-Cookie header value
+ * @param {URL} requestUrl - URL of the response that set it
+ * @param {number} [now=Date.now()] - Current time in milliseconds
+ * @returns {Object|null} Cookie record, or null when the header is malformed or names a domain
+ *   the responding host may not set cookies for
+ */
+function parseSetCookie(header, requestUrl, now = Date.now()) {
+  const [pair, ...attributeParts] = header.split(';');
+  const separator = pair.indexOf('=');
+  const name = separator === -1 ? '' : pair.slice(0, separator).trim();
+  if (!name) {
+    return null;
+  }
+
+  const attributes = readCookieAttributes(attributeParts);
+  const domain = cookieDomain(attributes.get('domain'), requestUrl.hostname.toLowerCase());
+  if (domain === null) {
+    return null;
+  }
+
+  const path = attributes.get('path');
+  const sameSite = { strict: 'Strict', lax: 'Lax', none: 'None' }[attributes.get('samesite')?.toLowerCase()];
+
+  return {
+    name,
+    value: pair.slice(separator + 1).trim(),
+    domain,
+    path: path?.startsWith('/') ? path : defaultCookiePath(requestUrl.pathname),
+    expires: cookieExpires(attributes.get('max-age'), attributes.get('expires'), now),
+    httpOnly: attributes.has('httponly'),
+    secure: attributes.has('secure'),
+    sameSite: sameSite ?? 'Lax'
+  };
+}
+
+// What a cookie's name and value may contain to be sent in a Cookie header.  A browser-written
+// session file can hold values a header cannot carry, such as characters beyond Latin-1, and
+// `fetch` refuses the whole request when one is present.
+const COOKIE_NAME = /^[\x21-\x3a\x3c\x3e-\x7e]+$/;
+const COOKIE_VALUE = /^[\x20-\x3a\x3c-\x7e\x80-\xff]*$/;
+
+/**
+ * Reports whether a value read from a session file is a usable cookie record.
+ *
+ * @param {*} cookie - Candidate record
+ * @returns {boolean} True when it has the fields the jar reads
+ */
+function isCookieRecord(cookie) {
+  return typeof cookie?.name === 'string' && COOKIE_NAME.test(cookie.name) &&
+    typeof cookie.value === 'string' && COOKIE_VALUE.test(cookie.value) &&
+    typeof cookie.domain === 'string' && cookie.domain !== '' &&
+    typeof cookie.path === 'string' && cookie.path.startsWith('/') &&
+    Number.isFinite(cookie.expires);
+}
+
+/**
+ * Holds cookies across requests and selects the ones each request carries.
+ *
+ * Records use Playwright's storageState shape, so session files written before the downloader
+ * stopped using Playwright still load.  A domain with a leading dot also covers its subdomains;
+ * one without is the exact host that set it.
+ */
+class CookieJar {
+  /**
+   * @param {Object[]} [cookies=[]] - Cookie records to start from
+   * @param {Object} [options] - Jar options
+   * @param {Function} [options.now=Date.now] - Clock in milliseconds, replaceable for tests
+   */
+  constructor(cookies = [], { now = Date.now } = {}) {
+    this._now = now;
+    this._cookies = new Map();
+    for (const cookie of cookies) {
+      this._store(cookie);
+    }
+  }
+
+  static _key(cookie) {
+    return `${cookie.domain}\u0000${cookie.path}\u0000${cookie.name}`;
+  }
+
+  _isExpired(cookie) {
+    return cookie.expires !== SESSION_COOKIE_EXPIRES && cookie.expires * 1000 <= this._now();
+  }
+
+  _store(cookie) {
+    const key = CookieJar._key(cookie);
+    if (this._isExpired(cookie)) {
+      this._cookies.delete(key);
+    } else {
+      this._cookies.set(key, cookie);
+    }
+  }
+
+  /**
+   * Stores the cookies a response set.
+   *
+   * @param {string[]} setCookieHeaders - The response's Set-Cookie header values
+   * @param {URL} requestUrl - URL of the response
+   */
+  storeFromResponse(setCookieHeaders, requestUrl) {
+    const now = this._now();
+    for (const header of setCookieHeaders) {
+      const cookie = parseSetCookie(header, requestUrl, now);
+      if (cookie) {
+        this._store(cookie);
+      }
+    }
+  }
+
+  /**
+   * Lists the cookies a request to the URL carries, longest path first, as RFC 6265 orders them.
+   *
+   * @param {URL} url - Request URL
+   * @returns {Object[]} Matching, unexpired cookie records
+   */
+  cookiesFor(url) {
+    const host = url.hostname.toLowerCase();
+    const secure = isSecureContext(url);
+
+    return [...this._cookies.values()]
+      .filter(cookie => {
+        const domainMatch = cookie.domain.startsWith('.')
+          ? domainMatches(host, cookie.domain.slice(1))
+          : host === cookie.domain;
+
+        return domainMatch &&
+          pathMatches(url.pathname, cookie.path) &&
+          (secure || !cookie.secure) &&
+          !this._isExpired(cookie);
+      })
+      .sort((a, b) => b.path.length - a.path.length);
+  }
+
+  /**
+   * @param {URL} url - Request URL
+   * @returns {string} Cookie header value for a request to the URL; empty when none match
+   */
+  headerFor(url) {
+    return this.cookiesFor(url).map(cookie => `${cookie.name}=${cookie.value}`).join('; ');
+  }
+
+  /**
+   * @param {string} name - Cookie name
+   * @param {URL} url - URL the cookie would be sent to
+   * @returns {string|undefined} Value of the named cookie a request to the URL would carry
+   */
+  get(name, url) {
+    return this.cookiesFor(url).find(cookie => cookie.name === name)?.value;
+  }
+
+  /**
+   * @returns {Object[]} Every unexpired cookie record, for saving
+   */
+  toJSON() {
+    return [...this._cookies.values()].filter(cookie => !this._isExpired(cookie));
   }
 }
+
+/**
+ * Describes why a JSON file could not be read.  The parser's own message quotes the text around the
+ * fault, which can be part of a cookie or a password, so it is not repeated.
+ *
+ * @param {Error} error - Error from reading or parsing the file
+ * @returns {string} Reason that is safe to log
+ */
+function jsonFileProblem(error) {
+  return error instanceof SyntaxError ? 'not valid JSON' : error.message;
+}
+
+/**
+ * Reads the cookies from a session file.
+ *
+ * A missing, unreadable or malformed file is not an error: it means there is no session to
+ * restore, and the run logs in instead.  The reason is returned so the caller can log it.
+ *
+ * @param {string} sessionPath - Session file path
+ * @returns {{cookies: Object[], skipped: number, problem: string|null}} Usable cookie records, the
+ *   number left out, and why none were read when the file could not be used
+ */
+function readSessionFile(sessionPath) {
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+  } catch (error) {
+    const problem = error.code === 'ENOENT' ? 'no session file' : `unreadable session file: ${jsonFileProblem(error)}`;
+    return { cookies: [], skipped: 0, problem };
+  }
+
+  if (!Array.isArray(state?.cookies)) {
+    return { cookies: [], skipped: 0, problem: 'session file has no cookie list' };
+  }
+
+  const cookies = state.cookies.filter(isCookieRecord);
+  return { cookies, skipped: state.cookies.length - cookies.length, problem: null };
+}
+
+// Errors that prevent a file being replaced but not, necessarily, being written: a directory that is
+// not writable, or a file that is itself a mount point, as in a container.
+const REPLACE_REFUSED = new Set(['EACCES', 'EPERM', 'EBUSY', 'EROFS']);
+
+const MAX_SYMLINKS = 40;
+
+/**
+ * Follows symbolic links to the path a write should go to, which need not exist yet.
+ *
+ * @param {string} filePath - Path that may be a symbolic link
+ * @returns {string} The path at the end of the links
+ * @throws {Error} When the links form a loop
+ */
+function followLinks(filePath) {
+  let target = filePath;
+  for (let links = 0; links < MAX_SYMLINKS; links++) {
+    if (!fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return target;
+    }
+    target = path.resolve(path.dirname(target), fs.readlinkSync(target));
+  }
+  throw new Error('too many symbolic links');
+}
+
+/**
+ * Replaces a file by writing a temporary one, readable by the owner only, and renaming it into place.
+ *
+ * @param {string} filePath - File to replace
+ * @param {string} content - New content
+ * @throws {Error} When the file cannot be replaced; the original is then untouched
+ */
+function replaceFile(filePath, content) {
+  const temporaryPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporaryPath, content, { mode: 0o600 });
+    fs.renameSync(temporaryPath, filePath);
+  } catch (error) {
+    // The temporary file holds live cookies, so it must not outlive a failed write.
+    fs.rmSync(temporaryPath, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Writes cookies to a session file, readable by the owner only since the cookies authenticate
+ * the account.  The file is replaced whole, so an interrupted write cannot leave a truncated session
+ * behind.  Where it cannot be replaced, it is written in place.
+ *
+ * A missing directory is created.  A symbolic link is written through, to the file it points
+ * to, rather than replaced.
+ *
+ * @param {string} sessionPath - Session file path
+ * @param {Object[]} cookies - Cookie records
+ * @throws {DownloaderError} When the file cannot be written
+ */
+function writeSessionFile(sessionPath, cookies) {
+  const content = JSON.stringify({ cookies, origins: [] }, null, 2);
+
+  try {
+    const target = followLinks(sessionPath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+
+    // Something other than a file, such as /dev/null, must not be replaced by one.
+    const existing = fs.statSync(target, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) {
+      fs.writeFileSync(target, content);
+      return;
+    }
+
+    try {
+      replaceFile(target, content);
+    } catch (error) {
+      if (!REPLACE_REFUSED.has(error.code)) {
+        throw error;
+      }
+      fs.writeFileSync(target, content, { mode: 0o600 });
+      restrictSessionFile(target);
+    }
+  } catch (error) {
+    throw new DownloaderError(`Could not save the session to ${sessionPath}: ${error.message}`);
+  }
+}
+
+/**
+ * Restricts an existing session file to its owner.  Session files written while the downloader
+ * used Playwright were created readable by everyone, and a session that stays valid is never
+ * rewritten, so they are tightened when read.
+ *
+ * @param {string} sessionPath - Session file path
+ * @returns {string|null} Why the permissions could not be changed, or null
+ */
+function restrictSessionFile(sessionPath) {
+  try {
+    if ((fs.statSync(sessionPath).mode & 0o077) !== 0) {
+      fs.chmodSync(sessionPath, 0o600);
+    }
+    return null;
+  } catch (error) {
+    return error.message;
+  }
+}
+
+/**
+ * Resolves a redirect's Location against the URL that sent it.  Only http and https are
+ * followed: anything else, such as a `data:` URL, would hand content the site did not serve to
+ * the page parser.
+ *
+ * @param {string} location - Location header value
+ * @param {URL} from - URL of the redirecting response
+ * @param {string} request - The request, for error messages
+ * @returns {URL} URL to request next
+ * @throws {DownloaderError} When the location is not an http or https URL
+ */
+function redirectTarget(location, from, request) {
+  let target;
+  try {
+    target = new URL(location, from);
+  } catch {
+    throw new DownloaderError(`${request} redirected to an invalid URL: ${location}`);
+  }
+
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+    throw new DownloaderError(`${request} redirected to a ${target.protocol} URL`);
+  }
+
+  return target;
+}
+
+// Node gives up on each of a host's addresses but the last after 250ms by default, which is shorter
+// than a connection over a slow or lossy link can take.
+const ADDRESS_ATTEMPT_TIMEOUT = 2000;
+setDefaultAutoSelectFamilyAttemptTimeout(ADDRESS_ATTEMPT_TIMEOUT);
+
+/**
+ * Describes why `fetch` failed.  It reports every network failure as "fetch failed", with the reason
+ * in `cause`, which for a host with several addresses holds one error for each and no message.
+ *
+ * @param {Error} error - Error thrown by `fetch`
+ * @returns {string} The reason
+ */
+function networkErrorReason(error) {
+  const { cause } = error;
+  const messages = (cause?.errors ?? [cause]).map(each => each?.message).filter(Boolean);
+  return [...new Set(messages)].join('; ') || cause?.code || error.message;
+}
+
+/**
+ * A minimal HTTP client over `fetch` that keeps cookies, which is all the site needs: every page
+ * is server-rendered, and both logging in and changing the format are single requests.
+ */
+class HttpClient {
+  /**
+   * @param {Object} options - Client options
+   * @param {number} options.timeout - Milliseconds a request may take, redirects and body included
+   * @param {CookieJar} [options.jar] - Cookies to start from
+   */
+  constructor({ timeout, jar = new CookieJar() }) {
+    this.timeout = timeout;
+    this.jar = jar;
+  }
+
+  /**
+   * Sends a GET, following redirects.
+   *
+   * @param {string} url - URL to fetch
+   * @returns {Promise<{url: string, status: number, ok: boolean, location: string|null, text: string}>}
+   *   The final response, with `url` naming the URL it came from after any redirects
+   * @throws {DownloaderError} On a network failure, a timeout or a redirect loop
+   */
+  get(url) {
+    return this._request('GET', url, { followRedirects: true });
+  }
+
+  /**
+   * Sends a request without following a redirect, so the caller can read where it points.
+   *
+   * @param {string} method - HTTP method
+   * @param {string} url - URL to send to
+   * @param {Object} [options] - Request options
+   * @param {Object} [options.headers] - Request headers
+   * @param {string} [options.body] - Request body
+   * @returns {Promise<{url: string, status: number, ok: boolean, location: string|null, text: string}>}
+   *   The response
+   * @throws {DownloaderError} On a network failure or a timeout
+   */
+  send(method, url, { headers = {}, body } = {}) {
+    return this._request(method, url, { headers, body, followRedirects: false });
+  }
+
+  async _request(method, url, { headers = {}, body, followRedirects }) {
+    // One deadline for the whole exchange, so a redirect or a slow body cannot extend it.
+    const signal = AbortSignal.timeout(this.timeout);
+
+    try {
+      let currentUrl = new URL(url);
+
+      for (let redirects = 0; ; redirects++) {
+        const cookie = this.jar.headerFor(currentUrl);
+        const response = await fetch(currentUrl, {
+          method,
+          headers: cookie ? { ...headers, cookie } : headers,
+          body,
+          redirect: 'manual',
+          signal
+        });
+
+        this.jar.storeFromResponse(response.headers.getSetCookie(), currentUrl);
+        const location = response.headers.get('location');
+
+        if (followRedirects && REDIRECT_STATUSES.has(response.status) && location) {
+          // An unread body holds its connection open until it is garbage collected.
+          await response.body?.cancel();
+          if (redirects >= MAX_REDIRECTS) {
+            throw new DownloaderError(`${method} ${url} redirected more than ${MAX_REDIRECTS} times`);
+          }
+          currentUrl = redirectTarget(location, currentUrl, `${method} ${url}`);
+          continue;
+        }
+
+        return {
+          url: currentUrl.href,
+          status: response.status,
+          ok: response.ok,
+          location,
+          text: await response.text()
+        };
+      }
+    } catch (error) {
+      if (error instanceof DownloaderError) {
+        throw error;
+      }
+      if (signal.aborted) {
+        throw new DownloaderError(`${method} ${url} timed out after ${this.timeout}ms`);
+      }
+      throw new DownloaderError(`${method} ${url} failed: ${networkErrorReason(error)}`);
+    }
+  }
+}
+
+// ===================================================================================
+//
+//  Top-Level Helper Functions
+//
+// ===================================================================================
 
 /**
  * Decodes the HTML entities the server uses when embedding JSON in the data-page
@@ -455,121 +1013,6 @@ function subcategoryOfRequiredFormat(pageData, url, expectedFormat) {
   return subcategory;
 }
 
-// What a cookie's name and value may contain to be sent in a Cookie header.  A browser-written
-// session file can hold values a header cannot carry, such as characters beyond Latin-1, and
-// Playwright refuses the whole request when one is present.
-const COOKIE_NAME = /^[\x21-\x3a\x3c\x3e-\x7e]+$/;
-const COOKIE_VALUE = /^[\x20-\x3a\x3c-\x7e\x80-\xff]*$/;
-const SAME_SITE_VALUES = new Set(['Strict', 'Lax', 'None']);
-
-/**
- * Reports whether a value read from a session file is a cookie record Playwright accepts and can
- * send.  Playwright rejects the whole session when any one record is malformed.
- *
- * @param {*} cookie - Candidate record
- * @returns {boolean} True when it can be restored
- */
-function isCookieRecord(cookie) {
-  return typeof cookie?.name === 'string' && COOKIE_NAME.test(cookie.name) &&
-    typeof cookie.value === 'string' && COOKIE_VALUE.test(cookie.value) &&
-    typeof cookie.domain === 'string' && cookie.domain !== '' &&
-    typeof cookie.path === 'string' && cookie.path.startsWith('/') &&
-    Number.isFinite(cookie.expires) &&
-    typeof cookie.httpOnly === 'boolean' &&
-    typeof cookie.secure === 'boolean' &&
-    SAME_SITE_VALUES.has(cookie.sameSite);
-}
-
-/**
- * Reduces a list of cookies to those Playwright accepts and can send, as a `storageState`.  Only the
- * fields checked above are kept, since Playwright also rejects a session for a malformed optional one.
- *
- * @param {Array} cookies - Candidate records
- * @returns {{cookies: Object[], origins: Array}} The usable cookies
- */
-function usableSession(cookies) {
-  const usable = cookies.filter(isCookieRecord).map(
-    ({ name, value, domain, path, expires, httpOnly, secure, sameSite }) =>
-      ({ name, value, domain, path, expires, httpOnly, secure, sameSite })
-  );
-  return { cookies: usable, origins: [] };
-}
-
-/**
- * Describes why a JSON file could not be read.  The parser's own message quotes the text around the
- * fault, which can be part of a cookie or a password, so it is not repeated.
- *
- * @param {Error} error - Error from reading or parsing the file
- * @returns {string} Reason that is safe to log
- */
-function jsonFileProblem(error) {
-  return error instanceof SyntaxError ? 'not valid JSON' : error.message;
-}
-
-/**
- * Reads a session file in Playwright's `storageState` format.
- *
- * A missing, unreadable or malformed file is not an error: it means there is no session to
- * restore, and the run logs in instead.  The reason is returned so the caller can log it.
- *
- * @param {string} sessionPath - Session file path
- * @returns {{state: Object|null, skipped: number, problem: string|null}} The usable cookies as a
- *   `storageState` and the number left out, or why the file could not be used
- */
-function readSessionFile(sessionPath) {
-  let state;
-  try {
-    state = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
-  } catch (error) {
-    const problem = error.code === 'ENOENT' ? 'no session file' : `unreadable session file: ${jsonFileProblem(error)}`;
-    return { state: null, skipped: 0, problem };
-  }
-
-  if (!Array.isArray(state?.cookies)) {
-    return { state: null, skipped: 0, problem: 'session file has no cookie list' };
-  }
-
-  const usable = usableSession(state.cookies);
-  return { state: usable, skipped: state.cookies.length - usable.cookies.length, problem: null };
-}
-
-/**
- * Writes a session file in Playwright's `storageState` format, creating a missing directory.
- *
- * @param {string} sessionPath - Session file path
- * @param {Object} storageState - Session to save
- * @throws {DownloaderError} When the file cannot be written
- */
-function writeSessionFile(sessionPath, storageState) {
-  try {
-    fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
-    fs.writeFileSync(sessionPath, JSON.stringify(storageState, null, 2));
-  } catch (error) {
-    throw new DownloaderError(`Could not save the session to ${sessionPath}: ${error.message}`);
-  }
-}
-
-/**
- * Sends a request through the given HTTP client.  A request that gets no response at all, such as
- * one refused or timed out, is reported as a DownloaderError naming the URL; Playwright's own error
- * carries a call log that is no use to the reader.
- *
- * @param {APIRequestContext} requestContext - HTTP client to send through
- * @param {'get'|'put'} method - Request method
- * @param {string} url - Request URL
- * @param {Object} [options] - Request options, merged over the default timeout
- * @returns {Promise<APIResponse>} The response, whatever its status
- * @throws {DownloaderError} When no response arrives
- */
-async function sendRequest(requestContext, method, url, options = {}) {
-  try {
-    return await requestContext[method](url, { timeout: CONFIG.timeout, ...options });
-  } catch (error) {
-    const reason = error.message.split('\n')[0];
-    throw new DownloaderError(`Request to ${url} failed: ${reason}`);
-  }
-}
-
 /**
  * Sends the format-setting PUT through the given HTTP client, authenticated with the XSRF token
  * from the client's own cookie jar, setting the account-wide format.
@@ -577,30 +1020,59 @@ async function sendRequest(requestContext, method, url, options = {}) {
  * The response redirects back to the page the format was set from, which there is no reason to
  * follow: every caller verifies with a read of its own.
  *
- * @param {APIRequestContext} requestContext - HTTP client whose session the format is set for
+ * @param {HttpClient} client - HTTP client whose session the format is set for
  * @param {Object} data - Request body; `snippet_lang` names the format
- * @returns {Promise<APIResponse>} The response
- * @throws {DownloaderError} When the client has no XSRF-TOKEN cookie, or the request gets no
- *   response or is rejected
+ * @returns {Promise<Object>} The response
+ * @throws {DownloaderError} When the client has no XSRF-TOKEN cookie, or the request is rejected
  */
-async function putSnippetLanguage(requestContext, data) {
-  const state = await requestContext.storageState();
-  const xsrfToken = state.cookies.find(cookie => cookie.name === 'XSRF-TOKEN');
-  if (!xsrfToken) {
-    throw new DownloaderError('no XSRF-TOKEN cookie');
-  }
-
-  const response = await sendRequest(requestContext, 'put', CONFIG.urls.language, {
-    headers: { 'x-xsrf-token': decodeURIComponent(xsrfToken.value) },
-    data,
-    maxRedirects: 0
+async function putSnippetLanguage(client, data) {
+  const url = CONFIG.urls.language;
+  const response = await client.send('PUT', url, {
+    headers: { 'content-type': 'application/json', 'x-xsrf-token': xsrfHeader(client, url) },
+    body: JSON.stringify(data)
   });
 
-  if (response.status() >= 400) {
-    throw new DownloaderError(`request rejected with HTTP ${response.status()}`);
+  if (response.status >= 400) {
+    throw new DownloaderError(`request rejected with HTTP ${response.status}`);
   }
 
   return response;
+}
+
+/**
+ * The `x-xsrf-token` header value the site requires on a state-changing request: the
+ * XSRF-TOKEN cookie, URL-decoded.
+ *
+ * @param {HttpClient} client - HTTP client holding the session's cookies
+ * @param {string} url - URL the request is sent to
+ * @returns {string} Header value
+ * @throws {DownloaderError} When the client holds no usable XSRF-TOKEN cookie for the URL
+ */
+function xsrfHeader(client, url) {
+  const token = client.jar.get('XSRF-TOKEN', new URL(url));
+  if (!token) {
+    throw new DownloaderError('no XSRF-TOKEN cookie');
+  }
+
+  // The site replaces it on every response, and an error about the header would quote it.
+  redactor.addCookies([{ value: token }]);
+
+  try {
+    return decodeURIComponent(token);
+  } catch {
+    throw new DownloaderError('malformed XSRF-TOKEN cookie');
+  }
+}
+
+/**
+ * Reports whether a URL is a login page, where the site sends any request it will not serve
+ * without a session.
+ *
+ * @param {string} url - URL to check
+ * @returns {boolean} True for a login page
+ */
+function isLoginUrl(url) {
+  return /\/login\/?$/.test(new URL(url).pathname);
 }
 
 function createConfig() {
@@ -722,15 +1194,11 @@ class TailwindPlusDownloader {
 
     this.logger = baseLogger.prefix('Main');
     this.baseLogger = baseLogger;
-    this.browser = null;
-    this.context = null;
-    this.mainPage = null;
 
-    // The HTTP client used for every read.  Replaced on login, since a client's cookie jar
-    // cannot be written to; replaced clients are retired here and disposed at teardown, because
-    // a worker may still be mid-request on one.
-    this.requestContext = null;
-    this.retiredRequestContexts = [];
+    // The HTTP client used for every request.  A login builds a new client and swaps it in, rather
+    // than logging in on this one: a worker may still be mid-request on the old session, and the
+    // response it receives must not overwrite the new session's cookies.
+    this.client = null;
     this.credentials = this.options.credentials;
     this.session = this.options.session;
 
@@ -786,8 +1254,8 @@ class TailwindPlusDownloader {
   }
 
   async start() {
-    // Exiting from the `catch` would skip the `finally` below, leaving the browser running, the
-    // trace unfinalized and the log file unflushed.  Record the outcome, tear down, then exit.
+    // Exiting from the `catch` would skip the `finally` below, leaving the account on the last
+    // format and the log file unflushed.  Record the outcome, tear down, then exit.
     let succeeded = false;
     let exitCode = 0;
 
@@ -913,8 +1381,8 @@ class TailwindPlusDownloader {
 
   /**
    * Handles an interrupt by asking the run to wind itself down, rather than tearing down from
-   * inside the signal handler.  Teardown from a handler would race the workers still driving the
-   * browser, and would then run a second time when `start()` reaches its `finally`.
+   * inside the signal handler.  Teardown from a handler would race the workers still making
+   * requests, and would then run a second time when `start()` reaches its `finally`.
    *
    * A second interrupt exits at once: the orderly path waits for in-flight work and restores the
    * account format, and someone pressing Ctrl-C twice is asking not to wait for that.
@@ -944,34 +1412,28 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Prepares the run's HTTP client and session: sets up the tracing directory if enabled, opens
-   * the request context from any saved session, and logs in when the session is missing or
-   * invalid.  `session` is a filename for a Playwright `storageState` file (saved after successful login)
+   * Prepares the run's HTTP client and session: restores the saved session when there is one, and
+   * logs in when it is missing or no longer valid.
    *
    * @throws {DownloaderError} When login is needed and fails
    */
   async _initializeSession() {
-    // Set up tracing directory if tracing is enabled
-    if (this.options.debugTrace) {
-      const extension = path.extname(this.options.output);
-      const baseName = path.basename(this.options.output, extension);
-      this.tracesDir = `${baseName}.traces`;
-
-      fs.mkdirSync(this.tracesDir, { recursive: true });
-
-      this.logger.debug(`Tracing enabled, traces will be saved to: ${this.tracesDir}`);
-    }
-
-    const { state, skipped, problem } = readSessionFile(this.session);
+    const { cookies, skipped, problem } = readSessionFile(this.session);
+    redactor.addCookies(cookies);
     if (problem) {
       this.logger.debug(`No session restored: ${problem}`);
     } else {
-      this.logger.debug(`Loaded ${state.cookies.length} cookie(s) from saved session, skipped ${skipped} unusable`);
+      this.logger.debug(`Loaded ${cookies.length} cookie(s) from saved session, skipped ${skipped} unusable`);
+
+      const permissionProblem = restrictSessionFile(this.session);
+      if (permissionProblem) {
+        this.logger.warn(`Could not restrict the session file to its owner: ${permissionProblem}`);
+      }
     }
 
-    await this._openRequestContext(state);
+    this.client = new HttpClient({ timeout: CONFIG.timeout, jar: new CookieJar(cookies) });
 
-    if (await this._validateSession()) {
+    if (await this._validateSession(this.client)) {
       this.logger.debug('Using existing valid session');
       return;
     }
@@ -982,100 +1444,27 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Opens the HTTP client, carrying the given session's cookies.
+   * Validates whether a client's session is authenticated with TailwindPlus, by reading the auth
+   * state from the Inertia data-page JSON in the server-rendered response.  The session can
+   * eventually expire, depending on TailwindPlus policy, and is then reported invalid.
    *
-   * Replacing the client is the only way to give it a new session, since its cookie jar cannot be
-   * written to directly, so a fresh login opens another one.  The previous client is retired
-   * rather than disposed: a worker may still be mid-request on it, and disposing would abort that.
-   *
-   * @param {Object|null} storageState - Session to open with, in Playwright's `storageState`
-   *   format, or null for none
-   */
-  async _openRequestContext(storageState) {
-    const contextOptions = storageState ? { storageState } : {};
-    redactor.addCookies(storageState?.cookies ?? []);
-
-    if (this.requestContext) {
-      this.retiredRequestContexts.push(this.requestContext);
-    }
-
-    this.requestContext = await request.newContext(contextOptions);
-  }
-
-  /**
-   * Launches a browser for the login form, which is the only part of a run that needs one.
-   *
-   * @throws {Error} When the browser cannot be launched
-   */
-  async _launchBrowser() {
-    this.logger.debug('Launching browser to log in');
-
-    this.browser = await chromium.launch({
-      headless: !this.options.debugHeaded,
-
-      // Playwright closes the browser on these signals by default, which would tear it down
-      // underneath the login flow.  The downloader handles the signal itself and winds the run
-      // down in order.
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      handleSIGHUP: false
-    });
-
-    // A login always starts without the saved session.  When the site still accepts it, as it does
-    // after a page served without a user, the login page redirects away and there is no form.
-    this.context = await this.browser.newContext();
-    this.context.setDefaultTimeout(CONFIG.timeout);
-
-    if (this.options.debugTrace) {
-      await startTracing(this.context, 'main', 'Main Downloader');
-    }
-
-    this.mainPage = await this.context.newPage();
-  }
-
-  /**
-   * Closes the browser opened for login, tolerating one that has already gone.
-   */
-  async _closeBrowser() {
-    if (this.options.debugTrace && this.context) {
-      await stopTracing(this.context, this.tracesDir, 'main');
-    }
-
-    if (this.browser) {
-      try {
-        await this.browser.close();
-      } catch (error) {
-        this.logger.debug(`Browser already closed: ${error.message}`);
-      }
-    }
-
-    this.browser = null;
-    this.context = null;
-    this.mainPage = null;
-  }
-
-  /**
-   * Validates whether the current session is authenticated with TailwindPlus.
-   * Reads auth state from the Inertia.js data-page JSON in the server-rendered response.
-   * The session can eventually expire, depending on TailwindPlus policy.  When this occurs the
-   * session is `invalid`, and credentials will be prompted for again.
-   *
+   * @param {HttpClient} client - Client whose session is checked
    * @returns {Promise<boolean>} True if session is valid (user is logged in)
-   * @throws {DownloaderError} When the site does not respond, or answers with an error
+   * @throws {DownloaderError} When the request fails, or the site answers with an error, since
+   *   neither says anything about the session
    */
-  async _validateSession() {
+  async _validateSession(client) {
     this.logger.debug('Validating session');
 
-    const response = await sendRequest(this.requestContext, 'get', CONFIG.urls.plus);
+    const response = await client.get(CONFIG.urls.plus);
 
-    // An expired session redirects to the login page, which carries no authenticated user.  Any
-    // other error says nothing about the session, and logging in would not get past it.
-    const loginRedirect = response.url().includes('/login');
-    if (!loginRedirect && !response.ok()) {
-      throw new DownloaderError(`Request to ${CONFIG.urls.plus} failed with HTTP ${response.status()}`);
+    // An expired session redirects to the login page, which carries no authenticated user.
+    const loginRedirect = isLoginUrl(response.url);
+    if (!loginRedirect && !response.ok) {
+      throw new DownloaderError(`Request to ${CONFIG.urls.plus} failed with HTTP ${response.status}`);
     }
 
-    const pageData = loginRedirect ? null : parseDataPageFromHtml(await response.text());
+    const pageData = loginRedirect ? null : parseDataPageFromHtml(response.text);
 
     const isAuthenticated = Boolean(pageData?.props?.auth?.user);
     this.logger.debug(`Session validation result: ${isAuthenticated ? 'valid' : 'invalid'}`);
@@ -1085,12 +1474,14 @@ class TailwindPlusDownloader {
 
   /**
    * Performs complete login flow for TailwindPlus authentication.
-   * Obtains credentials, retries login with resilient error handling, and saves session.
+   * Obtains credentials, submits the login form, verifies the new session and saves it.
    * If the credentials do not work (typo, password change, etc.) they are prompted for again.
    * If the user provided credentials via a prompt, offer to save (update) the credentials file.
    * Storing credentials is a convenience, and not required.
    *
-   * @throws {DownloaderError} When login fails after all retry attempts or user cancels
+   * @param {Object} [options] - Login options
+   * @param {boolean} [options.offerSave=true] - Whether prompted credentials may be saved
+   * @throws {DownloaderError} When login fails or the user cancels
    */
   async _login({ offerSave = true } = {}) {
     this.logger.debug('Logging in');
@@ -1098,59 +1489,39 @@ class TailwindPlusDownloader {
     // Mutable, since it could be invalid (if a typo) and re-prompted during flow.
     let credentials = await this._obtainCredentials();
 
-    // The form is the one thing a request cannot do, so a browser is opened just for it and
-    // closed again as soon as the session has been captured.
-    await this._launchBrowser();
+    while (true) {
+      // A new client for each attempt, so neither a rejected attempt nor the expired session
+      // carries cookies into the next.
+      const client = new HttpClient({ timeout: CONFIG.timeout });
+      const rejection = await this._submitLogin(client, credentials);
+      redactor.addCookies(client.jar.toJSON());
 
-    let storageState;
-    try {
-      while (true) {
-        // Reload the login page in the loop to clear any incorrect credentials errors
-        await this._loadLoginPage();
+      if (!rejection) {
+        await this._verifyNewSession(client);
+        this.logger.debug('Login successful');
 
-        const result = await this._resilientLogin({
-          page: this.mainPage,
-          email: credentials.email,
-          password: credentials.password,
-          source: credentials.source,
-          successUrl: CONFIG.urls.plus
-        });
-
-        if (result === 'success') {
-          break;
+        // The file only spares the next run a login, so failing to write it does not fail this one.
+        try {
+          writeSessionFile(this.session, client.jar.toJSON());
+          this.logger.debug(`Session saved to ${this.session}`);
+        } catch (error) {
+          this.logger.warn(`${error.message}.  The next run will log in again.`);
         }
 
-        if (result === 'bad_credentials') {
-          this.logger.error('Login failed, bad credentials.');
-
-          if (!process.stdin.isTTY) {
-            throw new DownloaderError('Login failed: bad credentials. Cannot prompt for new credentials in non-interactive mode.');
-          }
-          const answer = (await this._prompt({ prompt: 'Try again with new credentials? [Y/n]: ' })).toLowerCase();
-          if (answer === 'n' || answer === 'no') {
-            throw new DownloaderError('User aborted after failed login attempt.');
-          }
-          credentials = await this._promptCredentials();
-        }
+        this.client = client;
+        break;
       }
 
-      this.logger.debug('Login successful');
-      storageState = usableSession((await this.context.storageState()).cookies);
-    } finally {
-      await this._closeBrowser();
-    }
+      this.logger.error(`Login failed: ${rejection}`);
 
-    // The new session's cookies are not in the current client's jar, so open one that has them.
-    await this._openRequestContext(storageState);
-    await this._verifyNewSession();
-
-    // Saved only once verified, so a session the site did not authenticate is not reused.  The run
-    // has the session in memory, so one that cannot be saved costs only a login next time.
-    try {
-      writeSessionFile(this.session, storageState);
-      this.logger.debug(`Session saved to ${this.session}`);
-    } catch (error) {
-      this.logger.warn(`${error.message}.  The next run will log in again.`);
+      if (!process.stdin.isTTY) {
+        throw new DownloaderError(`Login failed: ${rejection} Cannot prompt for new credentials in non-interactive mode.`);
+      }
+      const answer = (await this._prompt({ prompt: 'Try again with new credentials? [Y/n]: ' })).toLowerCase();
+      if (answer === 'n' || answer === 'no') {
+        throw new DownloaderError('User aborted after failed login attempt.');
+      }
+      credentials = await this._promptCredentials();
     }
 
     // Only save if credentials came from user input (never when silently re-authenticating)
@@ -1160,33 +1531,19 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Loads the login form.
+   * Checks that an accepted login produced a session the site recognises.
    *
-   * @throws {DownloaderError} When the page cannot be loaded or is answered with an error
-   */
-  async _loadLoginPage() {
-    let response;
-    try {
-      response = await this.mainPage.goto(CONFIG.urls.login);
-    } catch (error) {
-      throw new DownloaderError(`Login page could not be loaded: ${error.message.split('\n')[0]}`);
-    }
-
-    if (!response.ok()) {
-      throw new DownloaderError(`Login page returned HTTP ${response.status()}`);
-    }
-  }
-
-  /**
-   * Checks that the session a login created is authenticated.  A session that cannot be checked,
-   * because the site answers with an error, is kept: the login itself succeeded.
+   * A session the site does not recognise means the login cannot work, so it is fatal.  A check
+   * that could not be made, because the site answered with an error, is not: the login was
+   * accepted, and a session that turns out to be unusable is caught by the next page read.
    *
-   * @throws {DownloaderError} When the site reports the new session as logged out
+   * @param {HttpClient} client - Client holding the new session
+   * @throws {DownloaderError} When the site does not recognise the session
    */
-  async _verifyNewSession() {
+  async _verifyNewSession(client) {
     let valid;
     try {
-      valid = await this._validateSession();
+      valid = await this._validateSession(client);
     } catch (error) {
       this.logger.warn(`Could not verify the new session: ${error.message}`);
       return;
@@ -1195,6 +1552,79 @@ class TailwindPlusDownloader {
     if (!valid) {
       throw new DownloaderError('Login was accepted, but the session it created is not authenticated');
     }
+  }
+
+  /**
+   * Submits the login form as the site's own page does, through a client with no session.
+   *
+   * The form posts the credentials with the XSRF token from the login page's cookies.  The site
+   * answers with a redirect either way: back to the login page when it rejects the credentials,
+   * with the reason flashed into the session for the next page load, and anywhere else when it
+   * accepts them.
+   *
+   * @param {HttpClient} client - Client to log in; it holds the session afterwards
+   * @param {{email: string, password: string}} credentials - Credentials to submit
+   * @returns {Promise<string|null>} Why the site rejected the credentials, or null when it
+   *   accepted them
+   * @throws {DownloaderError} When the login page cannot be loaded, or the site answers the form
+   *   with anything but a redirect
+   */
+  async _submitLogin(client, { email, password }) {
+    const loginUrl = CONFIG.urls.login;
+
+    // Loading the form first is what creates the session and the XSRF token the post needs.
+    const loginPage = await client.get(loginUrl);
+    this.logger.debug(`Login page: HTTP ${loginPage.status}`);
+    if (!loginPage.ok) {
+      throw new DownloaderError(`Login page returned HTTP ${loginPage.status}`);
+    }
+
+    // Checks that nothing between loading the credentials and building the request has altered them.
+    // They are redacted everywhere, so the log would not show it otherwise.
+    const body = JSON.stringify({ email, password, remember: true });
+    this.logger.debug(`Login request: ${redactor.compareCredentials(JSON.parse(body))}`);
+
+    const response = await client.send('POST', loginUrl, {
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/html',
+        'x-xsrf-token': xsrfHeader(client, loginUrl)
+      },
+      body
+    });
+
+    let target = null;
+    if (response.location) {
+      try {
+        target = new URL(response.location, loginUrl).href;
+      } catch {
+        throw new DownloaderError(`Login form redirected to an invalid URL: ${response.location}`);
+      }
+    }
+    this.logger.debug(`Login form: HTTP ${response.status}${target ? `, redirected to ${target}` : ''}`);
+
+    if (!REDIRECT_STATUSES.has(response.status) || !target) {
+      throw new DownloaderError(`Login form returned HTTP ${response.status}`);
+    }
+
+    if (!isLoginUrl(target)) {
+      return null;
+    }
+
+    // Rejected.  The reason is flashed into the session, so it appears on the next load of the form.
+    let errorsPage;
+    try {
+      errorsPage = await client.get(loginUrl);
+    } catch (error) {
+      return `the reason could not be read (${error.message}).`;
+    }
+    if (!errorsPage.ok) {
+      return `the reason could not be read (HTTP ${errorsPage.status}).`;
+    }
+    const errors = parseDataPageFromHtml(errorsPage.text)?.props?.errors ?? {};
+    const reasons = Object.values(errors).flat().filter(reason => typeof reason === 'string');
+
+    return reasons.length > 0 ? reasons.join(' ') : 'the site gave no reason.';
   }
 
   /**
@@ -1215,150 +1645,6 @@ class TailwindPlusDownloader {
     }
 
     return credentials;
-  }
-
-  /**
-   * Performs login with resilience to various on page scenarios
-   * Handles multiple scenarios during login process:
-   * - Form element not appearing (fatal error); unlikely to occur
-   * - React re-rendering clearing Playwright-filled inputs (HTML5 validation retry for 'required' inputs)
-   *     This is a bug in the Tailwind page -- form elements should be `disabled` until stable to accept input.
-   * - Invalid credentials will be retried after re-prompting, handling user-typo, password change, etc.
-   * - Successful login with redirect
-   * - The form answered with anything but a redirect (fatal error)
-   * Uses Promise.race() to handle whichever condition occurs first
-   *
-   * @param {Object} params - Login parameters
-   * @param {Page} params.page - Playwright page instance
-   * @param {string} params.email - User email for login
-   * @param {string} params.password - User password for login
-   * @param {string} params.source - Where the credentials came from
-   * @param {string} params.successUrl - URL to expect after successful login
-   * @param {string} [params.formSelector='form'] - CSS selector for login form
-   * @param {number} [params.timeout=15000] - Timeout in milliseconds for login attempt
-   * @returns {Promise<string>} Login result: 'success', 'bad_credentials', etc.
-   * @throws {DownloaderError} When the form is missing or refused, or the login does not complete
-   *   within the timeout
-   */
-  async _resilientLogin({ page, email, password, source, successUrl, formSelector = 'form', timeout = 15000 }) {
-    const startTime = Date.now();
-    const loginPath = new URL(CONFIG.urls.login).pathname;
-    const emailInput = page.getByRole('textbox', { name: 'Email' });
-    const passwordInput = page.getByRole('textbox', { name: 'Password' });
-    const submitButton = page.getByRole('button', { name: 'Sign in to account' });
-
-    while (Date.now() - startTime < timeout) {
-      try {
-        await emailInput.fill(email);
-        await passwordInput.fill(password);
-
-        // Read back from the page, which is known to clear or replace what was filled in.  The
-        // values are redacted everywhere, so this is what shows that the right ones are in use.
-        const compare = (actual, expected) => (actual === expected ? 'matches' : 'DIFFERS from');
-        const emailResult = compare(await emailInput.inputValue(), email);
-        const passwordResult = compare(await passwordInput.inputValue(), password);
-        this.logger.debug(`Login form: email ${emailResult} ${source}, password ${passwordResult} ${source}`);
-      } catch {
-        // Playwright's error is dropped, not repeated: it quotes the text being filled in, which
-        // would put the password in the log.
-        throw new DownloaderError('Login form could not be filled in: its email or password field is missing or disabled');
-      }
-
-      // --- Promise Declarations with Result Transformation ---
-
-      // Outcome 1: Successful navigation.
-      const navigationPromise = page.waitForURL(successUrl, { timeout: 5000 })
-        .then(() => 'success');
-
-      // Outcome 2: Incorrect credentials error message appears.
-      const badCredentialsPromise = page.getByText('These credentials do not match our records')
-        .waitFor({ state: 'visible', timeout: 5000 })
-        .then(() => 'bad_credentials');
-
-      // Outcome 3: The site answers the form with something other than a redirect.  It redirects
-      // whether it accepts the credentials or not, so anything else is a refusal of the login itself.
-      const refusedPromise = page.waitForResponse(
-        response => response.request().method() === 'POST' && new URL(response.url()).pathname === loginPath,
-        { timeout: 5000 }
-      ).then(response => {
-        const redirected = response.status() >= 300 && response.status() < 400;
-        return redirected ? new Promise(() => {}) : { refusedWith: response.status() };
-      });
-
-      // Outcome 4: Native form validation fails, or form isn't present, or context is destroyed.
-      const validationFailedPromise = page.evaluate((selector) => {
-        return new Promise((resolve) => {
-          const form = document.querySelector(selector);
-          if (!form) return resolve('form_not_found');
-          const requiredInputs = form.querySelectorAll('[required]');
-          if (requiredInputs.length === 0) return;
-          requiredInputs.forEach(input => {
-            input.addEventListener('invalid', (e) => {
-              e.preventDefault();
-              resolve('validation_failed');
-            }, { once: true });
-          });
-        });
-      }, formSelector).catch(error => {
-        if (error.message.includes('Execution context was destroyed')) {
-          return 'context_destroyed_by_navigation';
-        }
-        throw error;
-      });
-
-      // Arrange the promises; one of the outcomes will occur, determining what is done next.  This
-      // comes before the click because they can time out while it waits for the button, and a
-      // rejection nothing handles ends the process.
-      const outcome = Promise.race([
-        navigationPromise,
-        validationFailedPromise,
-        badCredentialsPromise,
-        refusedPromise
-      ]).catch(error => (error.name === 'TimeoutError' ? 'timeout' : { error }));
-
-      // Click the button to trigger one of the outcomes.
-      try {
-        await submitButton.click();
-      } catch (error) {
-        throw new DownloaderError(`Login form could not be submitted: ${error.message.split('\n')[0]}`);
-      }
-
-      const winner = await outcome;
-
-      // --- Handle the winner of the race ---
-
-      if (winner?.error) {
-        throw winner.error;
-      }
-
-      if (winner?.refusedWith) {
-        throw new DownloaderError(`Login form returned HTTP ${winner.refusedWith}`);
-      }
-
-      if (winner === 'form_not_found') {
-        throw new DownloaderError(`Login failed: Could not find the form element using the selector: "${formSelector}".`);
-      }
-
-      if (winner === 'validation_failed') {
-        this.logger.debug('Native form validation failed, likely due to a re-render. Retrying');
-        await page.waitForTimeout(100);
-        continue;
-      }
-
-      if (winner === 'bad_credentials') {
-        return 'bad_credentials';
-      }
-
-      // Check for the two possible success outcomes.
-      if (winner === 'success' || winner === 'context_destroyed_by_navigation') {
-        return 'success';
-      }
-
-      // Fallback for any other unexpected state.
-      this.logger.warn(`Login attempt ended in ambiguous state ('${winner}'). Retrying...`);
-      await page.waitForTimeout(250);
-    }
-    throw new DownloaderError(`Login did not complete within ${timeout}ms`);
   }
 
   _tryLoadCredentials(path) {
@@ -1429,7 +1715,9 @@ class TailwindPlusDownloader {
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
       try {
-        fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));
+        // The mode applies only to a file this creates, so an existing one is restricted as well.
+        fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2), { mode: 0o600 });
+        fs.chmodSync(this.credentials, 0o600);
         this.logger.info(`Credentials saved to ${this.credentials}`);
       } catch (error) {
         this.logger.warn(`Could not save the credentials to ${this.credentials}: ${error.message}`);
@@ -1468,12 +1756,12 @@ class TailwindPlusDownloader {
     const debugUrlFilter = this._initializeDebugFilter();
 
     // The product list is server-rendered into the page, so it is read rather than waited for.
-    const response = await sendRequest(this.requestContext, 'get', url);
-    if (!response.ok()) {
-      throw new DownloaderError(`Request to ${url} failed with HTTP ${response.status()}`);
+    const response = await this.client.get(url);
+    if (!response.ok) {
+      throw new DownloaderError(`Request to ${url} failed with HTTP ${response.status}`);
     }
 
-    const pageData = parseDataPageFromHtml(await response.text());
+    const pageData = parseDataPageFromHtml(response.text);
     const products = pageData?.props?.products;
     if (!Array.isArray(products) || products.length === 0) {
       throw new DownloaderError(`No product data found on ${url}`);
@@ -1591,16 +1879,16 @@ class TailwindPlusDownloader {
   async _fetchPageData(url) {
     for (let sessionAttempt = 0; ; sessionAttempt++) {
       const observedGeneration = this.sessionGeneration;
-      const response = await sendRequest(this.requestContext, 'get', url);
+      const response = await this.client.get(url);
 
       // A non-2xx that is not a login redirect is a transient/server problem, not a session
       // problem: surface it as retryable so the normal job retry handles it.
-      const loginRedirect = response.url().includes('/login');
-      if (!loginRedirect && !response.ok()) {
-        throw new DownloaderError(`Request to ${url} failed with HTTP ${response.status()}`);
+      const loginRedirect = isLoginUrl(response.url);
+      if (!loginRedirect && !response.ok) {
+        throw new DownloaderError(`Request to ${url} failed with HTTP ${response.status}`);
       }
 
-      const pageData = loginRedirect ? null : parseDataPageFromHtml(await response.text());
+      const pageData = loginRedirect ? null : parseDataPageFromHtml(response.text);
       if (pageData?.props?.auth?.user) {
         return pageData;
       }
@@ -1675,10 +1963,6 @@ class TailwindPlusDownloader {
   }
 
   _showStartMessage() {
-    if (this.options.debugTrace) {
-      this.logger.info(`Tracing enabled. Traces will be saved to: ${this.tracesDir}`);
-    }
-
     if (this.options.debugShortTest) {
       this.logger.info(`Short test mode: Limiting to 2 URLs.`);
     }
@@ -1825,11 +2109,10 @@ class TailwindPlusDownloader {
   async _putFormat(targetFormat) {
     for (let sessionAttempt = 0; ; sessionAttempt++) {
       const observedGeneration = this.sessionGeneration;
-      const response = await putSnippetLanguage(this.requestContext, { snippet_lang: targetFormat.toString() });
+      const response = await putSnippetLanguage(this.client, { snippet_lang: targetFormat.toString() });
 
-      const location = response.headers()['location'];
-      const sessionEnded = response.status() >= 300 && response.status() < 400 && location &&
-        new URL(location, CONFIG.urls.language).pathname === new URL(CONFIG.urls.login).pathname;
+      const sessionEnded = REDIRECT_STATUSES.has(response.status) && response.location &&
+        isLoginUrl(new URL(response.location, CONFIG.urls.language).href);
       if (!sessionEnded) {
         this.accountFormat = targetFormat;
         return;
@@ -2085,8 +2368,7 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Tears down the run: reports the outcome, closes the page, finalizes any trace, closes the
-   * browser, and closes the logger.
+   * Tears down the run: reports the outcome and closes the logger.
    *
    * @param {Object} [options] - Teardown options
    * @param {boolean} [options.completed=true] - Whether the run finished its work.  A failed run
@@ -2098,23 +2380,6 @@ class TailwindPlusDownloader {
     if (completed) {
       this._showStopMessage();
     }
-
-    // A browser is normally closed as soon as login finishes, so one is open here only if the run
-    // ended during login; _closeBrowser is a no-op otherwise.
-    await this._closeBrowser();
-
-    for (const context of [...this.retiredRequestContexts, this.requestContext]) {
-      if (!context) {
-        continue;
-      }
-      try {
-        await context.dispose();
-      } catch (error) {
-        this.logger.debug(`Request context already disposed: ${error.message}`);
-      }
-    }
-    this.retiredRequestContexts = [];
-    this.requestContext = null;
 
     await this.baseLogger.close();
   }
@@ -2139,7 +2404,7 @@ class Worker {
 
   /**
    * Starts the worker and begins processing jobs from the downloader's job queue.
-   * Jobs are plain HTTP GETs through the downloader's request context.
+   * Jobs are plain HTTP GETs through the downloader's HTTP client.
    *
    * If a job (URL to download in the current format) fails, it is returned to the main downloader,
    * and re-queued to be attempted again; up to the --retries limit.  A job generally fails with a
@@ -2148,7 +2413,7 @@ class Worker {
    * supported.  A mid-run session expiry is re-authenticated and resumed automatically; a
    * SessionError aborts the run only when the session cannot be restored.
    *
-   * @throws {DownloaderError} When context creation fails or job processing encounters fatal errors
+   * @throws {DownloaderError} When job processing encounters fatal errors
    */
   async start() {
     if (this.state === 'started') {
@@ -2251,7 +2516,7 @@ class Worker {
   }
 
   /**
-   * Stops the worker.  Workers read through the downloader's request context and hold no
+   * Stops the worker.  Workers read through the downloader's HTTP client and hold no
    * resources of their own, so there is nothing to dispose.
    */
   stop() {
@@ -2320,14 +2585,6 @@ function parseArgs() {
       type: 'string',
       requiresArg: true,
       describe: 'Process only specific URLs from a file, comments allowed with #'
-    })
-    .option('debug-headed', {
-      type: 'boolean',
-      describe: 'Run browser in headed mode (shows browser window)'
-    })
-    .option('debug-trace', {
-      type: 'boolean',
-      describe: 'Enable tracing to debug browser interactions, saved in directory `[OUTPUT].traces`'
     })
     .option('output-format', {
       choices: ['json', 'dir'],
@@ -2434,10 +2691,18 @@ async function main() {
   await downloader.start();
 }
 
-// Exported for unit tests.  These are the pure parts: no network, browser or session, so they can
-// be called directly rather than through a download.
+// Exported for unit tests.  These are the parts that need no session, so they can be called
+// directly rather than through a download.
 export {
   Redactor,
+  CookieJar,
+  HttpClient,
+  parseSetCookie,
+  readSessionFile,
+  writeSessionFile,
+  restrictSessionFile,
+  xsrfHeader,
+  isLoginUrl,
   decodeHtmlEntities,
   parseDataPageFromHtml,
   isEcommerceUrl,

@@ -84,6 +84,9 @@ rather than assumption.
 This is what lets a run set the format once and then fetch every page, repeating for each of the
 18 formats, rather than setting a format per component.
 
+The format belongs to the account, not the session.  A second, separate login reads the format set
+through the first, so logging in again partway through a run does not change it.
+
 ### Reading the response
 
 After setting the format, the page can be read either way:
@@ -101,18 +104,39 @@ up the current version.
 The downloader reads the rendered HTML.  The Inertia form is recorded here because it is the cheaper
 read if the byte count ever matters.
 
-## No browser is needed to read
+## Logging in is a request
 
-Playwright's `APIRequestContext` performs all of this with no browser binary present.  Confirmed by
-running with `PLAYWRIGHT_BROWSERS_PATH` pointed at an empty directory: requests succeeded while
-`chromium.launch` failed because no executable existed.
+The login page is a React form, but submitting it is a single request, which a client can send
+directly:
 
-A browser is launched only for the login form, which is the one interaction that genuinely needs
-one.  The session is then exported with `storageState` and handed to a request context, so a run
-with a valid session never starts a browser at all.
+```
+GET  https://tailwindcss.com/plus/login          creates the session and the XSRF-TOKEN cookie
 
-That is also why CI installs no browser: the tests that run without credentials never reach login.
-The scheduled site check installs one, because logging in is the whole point of it.
+POST https://tailwindcss.com/plus/login
+  content-type: application/json
+  x-xsrf-token: <URL-decoded XSRF-TOKEN cookie>
+
+  {"email":"...","password":"...","remember":true}
+```
+
+The body is what the page's own form sends: its Inertia `useForm` holds exactly those three fields,
+with `remember` already true.  The Inertia headers the page adds are not required, and leaving them
+out avoids depending on the page data's `version`.
+
+The site answers with a 302 either way.  It points back to `/plus/login` when the credentials are
+rejected, with the reason flashed into the session: the next load of the login page carries it in
+`props.errors`, for example `{"email":"These credentials do not match our records."}`.  It points to
+`/plus` when they are accepted, and sets a new session cookie, a `remember_web_<hash>` cookie
+lasting 400 days, and a new random-name cookie, deleting the old one with `Max-Age=0`.
+
+The page loads no CAPTCHA or bot challenge.  Confirmed by reading the login page and its script
+bundle, and by logging in with plain requests.
+
+## No browser is needed
+
+Every read is a plain GET of server-rendered HTML, the format change is a PUT and the login is a
+POST, so nothing about the site requires a browser.  Requests carry the session as cookies, and the
+state-changing ones add the XSRF header.
 
 ## Component listings
 
@@ -166,13 +190,18 @@ Modes are code variants, not display preferences:
 A GET of any `/plus` page returns everything needed to make a format request, including the
 redirect an unauthenticated request receives:
 
-| Cookie | Role |
-|---|---|
-| `XSRF-TOKEN` | CSRF token; readable, not httpOnly |
-| `tailwind_plus_session` | Laravel session |
-| 40-character random name | Encrypted state; the name varies per session |
+| Cookie                   | Role                                                         |
+| ------------------------ | ------------------------------------------------------------ |
+| `XSRF-TOKEN`             | CSRF token; readable, not httpOnly                           |
+| `tailwind_plus_session`  | Laravel session                                              |
+| 40-character random name | Encrypted state; the name varies per session                 |
+| `remember_web_<hash>`    | Laravel's remember-me cookie; set on login, lasting 400 days |
 
-Values are encrypted and base64-encoded.  Clearing them resets the format to the default.
+Every cookie is set with `path=/; secure; samesite=lax`, and all but `XSRF-TOKEN` are httpOnly.  The
+session cookies last two hours (`Max-Age=7200`) and are re-sent on every response, so each request
+extends them.
+
+Values are encrypted and base64-encoded.
 
 ## URL structure
 
@@ -219,11 +248,6 @@ data.props.subcategory.components.some(c => c.snippet && c.snippet.mode !== null
 Note that the attribute is only fresh on a full load.  After any in-page interaction it still holds
 the original response, so reload before reading it again.
 
-Traces are the other tool, from `--debug-trace`.  In the Playwright trace viewer, turn on absolute
-timestamps so actions and network requests can be lined up against a `--log` file, and use
-right-click on a navigation action to jump to its network requests.  Traces record the login, so
-they contain credentials and session tokens in plaintext -- never commit or share one.
-
 ## What would break this
 
 The site is not a documented API, so it is worth knowing what the tool is exposed to:
@@ -231,7 +255,8 @@ The site is not a documented API, so it is worth knowing what the tool is expose
 - The `data-page` attribute, and the shape of `props.subcategory.components`
 - The format endpoint, its `snippet_lang` spelling, and the CSRF header it requires
 - The account-wide scope of a format change
-- The login form, the only remaining browser interaction
+- The login form's endpoint, its field names, and the redirect that separates acceptance from
+  rejection
 
 A change to any of these surfaces as a failed run rather than as wrong output: setting a format
 re-reads a page and checks every component came back in the format that was asked for, so a request

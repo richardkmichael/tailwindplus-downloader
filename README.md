@@ -23,8 +23,8 @@ Output is written to `tailwindplus-components-[TIMESTAMP].json` in the current d
 
 ## Setup
 
-`npx` requires no installation.  A browser is needed only to log in, so Playwright Chromium and its
-system dependencies are required for a first run, and for any run whose saved session has expired.
+`npx` requires no installation, and nothing beyond Node.js: the downloader logs in and reads the
+site with plain HTTP requests, so no browser is downloaded or launched.
 
 To use the agent skill, clone the repo and symlink, or copy the
 [`contrib/tailwind-plus/`](contrib/tailwind-plus/) directory from GitHub:
@@ -245,8 +245,6 @@ they are skipped, and the run reports how many were skipped and why.
 - Node.js on a current LTS line — 22, 24 or 26 — and npm.  Odd-numbered releases are not
   long-term support lines and are not supported; `npm` warns rather than refusing, so a run on one
   may fail in less obvious ways.
-- Playwright Chromium and its system dependencies — for logging in; a run with a saved session
-  launches no browser
 - git — optional, provides better diffs (recommended)
 
 ## Data Format
@@ -360,7 +358,7 @@ tailwindplus-components-[TIMESTAMP]/
 ## How It Works
 
 TailwindPlus renders each page's component data into the HTML as JSON, so the code is read out of
-the response rather than off the rendered page.  Almost every step is a plain HTTP request.
+the response rather than off the rendered page.  Every step is a plain HTTP request.
 
 1. Prompts for credentials, if not provided, and logs in to establish a session
 2. Saves the session automatically, to use it on the next run -- no need to store credentials
@@ -369,7 +367,8 @@ the response rather than off the rendered page.  Almost every step is a plain HT
 5. Runs workers to fetch component pages in parallel
 6. Organizes the result into a hierarchy (JSON file or directory) matching the site
 
-A browser is launched only for the login form.  A run with a saved session never starts one.
+Logging in is a request too: the credentials are posted to the login form, as the site's own page
+does, and the session cookies it returns are saved.  No browser is involved at any point.
 
 ## Development
 
@@ -393,16 +392,15 @@ shellcheck test/smoke-test.sh
 
 ### Testing
 
-Unit tests cover the pure logic -- entity decoding, page-data parsing, format selection and
-sorting -- and need no network.
+Unit tests cover the pure logic -- entity decoding, page-data parsing, format selection, sorting,
+cookie handling and the session file -- and need no network.
 
 ```bash
 npm run test:unit
 ```
 
 Integration tests run the whole downloader against a local stand-in for the site, covering logging
-in, sessions and failed requests.  They need no account.  The tests that log in are skipped where
-Playwright's Chromium is not installed.
+in, sessions and failed requests.  They need no account.
 
 ```bash
 npm run test:integration

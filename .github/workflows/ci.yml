@@ -36,7 +36,6 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # Browsers are not needed to lint; the postinstall download is pure cost here.
       - run: npm ci --ignore-scripts
 
       - run: npm run lint
@@ -55,9 +54,5 @@ jobs:
           cache: npm
 
       - run: npm ci --ignore-scripts
-
-      # The integration tests that log in drive a browser through the login form, and are skipped
-      # without one.
-      - run: npx playwright install --with-deps chromium
 
       - run: npm test

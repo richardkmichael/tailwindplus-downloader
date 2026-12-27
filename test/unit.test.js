@@ -228,6 +228,15 @@ describe('Redactor', () => {
       'GET /plus\n  - cookie: [REDACTED session cookie]\n  - x-xsrf-token: [REDACTED session cookie]\n  - accept: */*');
   });
 
+  test('compares credentials with the ones loaded, whatever their length, showing neither', () => {
+    const redactor = new Redactor();
+    redactor.addCredentials({ email: 'user@example.com', password: 'abc', source: 'credentials file' });
+    assert.equal(redactor.compareCredentials({ email: 'user@example.com', password: 'abc' }),
+      'email matches credentials file, password matches credentials file');
+    assert.equal(redactor.compareCredentials({ email: 'user@example.com', password: 'ab' }),
+      'email matches credentials file, password DIFFERS from credentials file');
+  });
+
   test('an empty password matches nothing', () => {
     const redactor = new Redactor();
     redactor.addCredentials({ ...credentials, password: '' });
