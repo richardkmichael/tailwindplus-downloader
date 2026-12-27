@@ -26,6 +26,14 @@ const FRAMEWORKS = ['html', 'react', 'vue'];
 const VERSIONS = [3, 4];
 const MODES = ['system', 'light', 'dark'];
 
+// A download under its default name.  The date in it is what makes the names sort by age.
+const DOWNLOAD_NAME = /^tailwindplus-components-\d{4}-\d{2}-\d{2}-\d{6}\.json$/;
+
+/**
+ * A problem with what the user asked for or supplied, reported without a stack trace
+ */
+class DiffError extends Error {}
+
 const toCamelCase = (key) => key.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
 const toOptionName = (key) => `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 
@@ -222,59 +230,101 @@ function parseArgs(args = hideBin(process.argv)) {
 }
 
 /**
- * Auto-discover component files
+ * Choose the two files to compare: those named, or the most recent downloads for a side that is not
+ *
+ * @param {string[]} fileNames - Names of the files in the working directory
+ * @param {Object} options - Parsed command line options
+ * @returns {{oldFile: string, newFile: string}} Files to compare
+ * @throws {DiffError} When there is no download to compare with
  */
-function discoverFiles(options) {
-  if (options.file) {
+function chooseFiles(fileNames, { file, oldFile, newFile }) {
+  if (file) {
     // One download, two formats: both sides read the same file.
-    options.oldFile = options.file;
-    options.newFile = options.file;
-    return;
+    return { oldFile: file, newFile: file };
+  }
+  if (oldFile && newFile) {
+    return { oldFile, newFile };
   }
 
-  if (options.oldFile && options.newFile) {
-    return; // Both files specified
+  // Names holding a date sort by age.  Any other name, such as a link to the newest download, would
+  // sort after them all.
+  const downloads = fileNames.filter(name => DOWNLOAD_NAME.test(name)).sort();
+  const noneFor = (wanted) => new DiffError(
+    `No download ${wanted} found here.  Downloads found: ${downloads.join(', ') || 'none'}.  ` +
+    'Name both files with --old-file and --new-file.');
+
+  if (!oldFile && !newFile) {
+    if (downloads.length < 2) {
+      throw noneFor('to compare the newest one with');
+    }
+    return { oldFile: downloads.at(-2), newFile: downloads.at(-1) };
   }
 
-  // Find all tailwindplus component files
-  const files = fs.readdirSync('.')
-    .filter(file => file.startsWith('tailwindplus-components-') && file.endsWith('.json'))
-    .sort();
-
-  if (files.length < 2) {
-    console.error('Error: Need at least 2 component files for comparison');
-    console.error('Available files:', files);
-    process.exit(1);
+  // A named file that holds a date is compared with the nearest that is older, or the newest that
+  // is newer.  One that does not says nothing about its age, so any download will do.
+  const named = path.basename(oldFile ?? newFile);
+  const dated = DOWNLOAD_NAME.test(named);
+  if (oldFile) {
+    const newest = downloads.filter(name => !dated || name > named).at(-1);
+    if (!newest) {
+      throw noneFor(`newer than ${named}`);
+    }
+    return { oldFile, newFile: newest };
   }
 
-  if (!options.oldFile) {
-    options.oldFile = files[files.length - 2]; // Second most recent
+  const older = downloads.filter(name => !dated || name < named).at(-1);
+  if (!older) {
+    throw noneFor(`older than ${named}`);
   }
-  if (!options.newFile) {
-    options.newFile = files[files.length - 1]; // Most recent
-  }
-
-  console.log(`Auto-discovered files:`);
-  console.log(`  Old: ${options.oldFile}`);
-  console.log(`  New: ${options.newFile}`);
+  return { oldFile: older, newFile };
 }
 
 /**
- * Load and validate JSON files
+ * Read a download
+ *
+ * @param {string} filePath - File to read
+ * @returns {{data: Object, components: Object}} The whole file, and its component tree
+ * @throws {DiffError} When it cannot be read, or holds no components
+ */
+function readDownload(filePath) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'EISDIR') {
+      throw new DiffError(`${filePath} is a directory: only a download in a single JSON file can be compared`);
+    }
+    throw new DiffError(`Could not read ${filePath}: ${error.message}`);
+  }
+
+  // Early downloads are the component tree alone.
+  const components = data?.tailwindplus ?? data;
+  if (getComponentPaths(components).length === 0) {
+    throw new DiffError(`${filePath} holds no TailwindPlus components`);
+  }
+
+  return { data, components };
+}
+
+/**
+ * Read both sides of a comparison
+ *
+ * @throws {DiffError} When a file cannot be read, or both are the same one
  */
 function loadFiles(options) {
-  const oldData = JSON.parse(fs.readFileSync(options.oldFile, 'utf8'));
+  const { data: oldData, components: oldComponents } = readDownload(options.oldFile);
 
-  // A --file comparison reads the same file on both sides.  The comparison never mutates the
-  // trees, so parse the file once and share it; a download file can run to many megabytes.
-  const newData = options.newFile === options.oldFile
-    ? oldData
-    : JSON.parse(fs.readFileSync(options.newFile, 'utf8'));
+  // Parsed once and shared, since a file can run to many megabytes and the comparison never
+  // changes the trees.
+  if (options.file) {
+    return { oldData, newData: oldData, oldComponents, newComponents: oldComponents };
+  }
 
-  // Extract component data (handle both old and new formats)
-  const oldComponents = oldData.tailwindplus || oldData;
-  const newComponents = newData.tailwindplus || newData;
+  if (!options.from && fs.realpathSync(options.oldFile) === fs.realpathSync(options.newFile)) {
+    throw new DiffError(`${options.oldFile} and ${options.newFile} are the same file`);
+  }
 
+  const { data: newData, components: newComponents } = readDownload(options.newFile);
   return { oldData, newData, oldComponents, newComponents };
 }
 
@@ -406,10 +456,13 @@ function findSnippetCode(component, { framework, version, mode }) {
  * for every leaf component.
  */
 function forEachComponent(components, callback) {
-  for (const [category, categoryData] of Object.entries(components)) {
-    for (const [subcategory, subcategoryData] of Object.entries(categoryData)) {
-      for (const [group, groupData] of Object.entries(subcategoryData)) {
-        for (const [component, componentData] of Object.entries(groupData)) {
+  // Anything else is not part of a component tree.
+  const entriesOf = (value) => (value && typeof value === 'object' ? Object.entries(value) : []);
+
+  for (const [category, categoryData] of entriesOf(components)) {
+    for (const [subcategory, subcategoryData] of entriesOf(categoryData)) {
+      for (const [group, groupData] of entriesOf(subcategoryData)) {
+        for (const [component, componentData] of entriesOf(groupData)) {
           callback(componentData, { category, subcategory, group, component });
         }
       }
@@ -930,7 +983,7 @@ async function reportResults(results, options) {
  */
 async function main() {
   const options = parseArgs();
-  discoverFiles(options);
+  Object.assign(options, chooseFiles(fs.readdirSync('.'), options));
 
   const { oldData, newData, oldComponents, newComponents } = loadFiles(options);
 
@@ -975,6 +1028,7 @@ export {
   formatName,
   validateOptions,
   parseArgs,
+  chooseFiles,
   getComparisons,
   getComponentPaths,
   getComponentPathsAtFormat,
@@ -995,8 +1049,15 @@ const executedDirectly = process.argv[1] &&
   fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
 
 if (executedDirectly) {
+  // The reader of a pipe, such as `head`, may stop before the output ends.
+  process.stdout.on('error', error => process.exit(error.code === 'EPIPE' ? 0 : 1));
+
   main().catch(error => {
-    console.error('[FATAL]', error);
+    if (error instanceof DiffError) {
+      console.error(`Error: ${error.message}`);
+    } else {
+      console.error('[FATAL]', error);
+    }
     process.exit(1);
   });
 }

@@ -11,6 +11,7 @@ import {
   formatName,
   validateOptions,
   parseArgs,
+  chooseFiles,
   getComparisons,
   getComponentPaths,
   getComponentPathsAtFormat,
@@ -181,6 +182,42 @@ describe('parseArgs', () => {
 
     assert.ok(!('names-only' in options));
     assert.ok(!('tw-from' in options));
+  });
+});
+
+describe('chooseFiles', () => {
+  const [july, october, december] = ['2026-07-11-085304', '2026-10-29-174026', '2026-12-27-123901']
+    .map(date => `tailwindplus-components-${date}.json`);
+  const here = ['tailwindplus-components-latest.json', december, july, 'notes.json', october, `${december}.bak`];
+
+  test('takes the two newest downloads, ignoring a link to the latest', () => {
+    assert.deepEqual(chooseFiles(here, {}), { oldFile: october, newFile: december });
+  });
+
+  test('compares a named download with the one before it, or the newest after it', () => {
+    assert.deepEqual(chooseFiles(here, { newFile: october }), { oldFile: july, newFile: october });
+    assert.deepEqual(chooseFiles(here, { newFile: `../elsewhere/${october}` }), { oldFile: july, newFile: `../elsewhere/${october}` });
+    assert.deepEqual(chooseFiles(here, { oldFile: july }), { oldFile: july, newFile: december });
+  });
+
+  test('compares a file whose name holds no date with the newest download', () => {
+    assert.deepEqual(chooseFiles([december], { oldFile: 'mine.json' }), { oldFile: 'mine.json', newFile: december });
+    assert.deepEqual(chooseFiles([december], { newFile: 'mine.json' }), { oldFile: december, newFile: 'mine.json' });
+  });
+
+  test('never chooses the named file for the other side', () => {
+    assert.throws(() => chooseFiles(here, { oldFile: december }), /No download newer than .*2026-12-27/);
+    assert.throws(() => chooseFiles(here, { newFile: july }), /No download older than .*2026-07-11/);
+  });
+
+  test('needs two downloads when neither is named', () => {
+    assert.throws(() => chooseFiles([december], {}), new RegExp(`Downloads found: ${december}`));
+    assert.throws(() => chooseFiles([], {}), /Downloads found: none/);
+  });
+
+  test('uses the files that are named', () => {
+    assert.deepEqual(chooseFiles([], { oldFile: 'a', newFile: 'b' }), { oldFile: 'a', newFile: 'b' });
+    assert.deepEqual(chooseFiles([], { file: 'a' }), { oldFile: 'a', newFile: 'a' });
   });
 });
 

@@ -623,6 +623,37 @@ test_diff_component_counts() {
 # Comparing two formats out of one file is the case with no second download to fall back on, so it
 # is driven end to end here: one file, one marketing component whose light and dark snippets
 # differ, and one eCommerce component with no modes at all.
+test_diff_chooses_files() {
+  local dir="$RUN_DIR/23-diff-files"
+  mkdir -p "$dir"
+  local fail_before=$FAIL
+
+  local template='{"tailwindplus":{"P":{"C":{"S":{"One":{"name":"One","snippets":[{"name":"html","version":4,"mode":"light","code":"<p>%s</p>"}]}}}}}}\n'
+  # shellcheck disable=SC2059 # The template is a constant defined above.
+  printf "$template" before > "$dir/tailwindplus-components-2026-01-01-000000.json"
+  # shellcheck disable=SC2059
+  printf "$template" after > "$dir/tailwindplus-components-2026-02-02-000000.json"
+  ln -s tailwindplus-components-2026-02-02-000000.json "$dir/tailwindplus-components-latest.json"
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && node "$2" > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
+  check_log_contains "a link to the newest download is not compared with it" "$dir/output.txt" '1 changed'
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=tailwindplus-components-2026-02-02-000000.json --new-file=tailwindplus-components-latest.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "same.txt"
+  check_log_contains "the same file twice is refused" "$dir/same.txt" 'are the same file'
+
+  echo '{"unrelated":[1,null,"text"]}' > "$dir/other.json"
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=other.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "other.txt"
+  check_log_contains "a file that is not a download is refused" "$dir/other.txt" 'other.json holds no TailwindPlus components'
+
+  [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
+}
+
 test_diff_descriptions() {
   local dir="$RUN_DIR/22-diff-descriptions"
   mkdir -p "$dir"
@@ -781,6 +812,7 @@ TESTS=(
   "URL file with no URLs aborts|test_url_file_empty"
   "interrupt shuts down cleanly|test_interrupt_shuts_down"
   "diff: component counts reported|test_diff_component_counts"
+  "diff: files chosen|test_diff_chooses_files"
   "diff: descriptions compared|test_diff_descriptions"
   "diff: formats within one file|test_diff_formats_within_one_file"
   "options reach the run|test_options_reach_the_run"
