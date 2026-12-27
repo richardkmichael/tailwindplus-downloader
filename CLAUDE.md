@@ -18,8 +18,11 @@ It describes the site, not the downloader, so it stays accurate as the downloade
 
 ## Testing Guidelines
 - Run with `--log`.  It writes a debug log beside the output, same basename with a `.log` suffix.
-- Leave `--output` at its default.  It is timestamped and `.gitignore` matches it, so runs cannot
-  clobber each other and downloaded components stay out of tracked paths.
+- Leave `--output` at its default for a run limited by `--debug-short-test` or `--debug-url-file`.  It
+  is timestamped and `.gitignore` matches it, so runs cannot clobber each other and downloaded
+  components stay out of tracked paths.
+- Give a full run an `--output`, such as `tailwindplus-components-test.json`.  Its default replaces the
+  user's own download.
 
 ## Unit Tests
 
@@ -77,7 +80,7 @@ Each test is self-contained in its own numbered subdirectory under `run.PID/` (e
 
 ## Testing a release tag via npx
 
-Smoke-test with the URL file, leaving the output at its default.  That names the download and its
+Smoke-test with the URL file, leaving the output at its default.  With a URL file, that names the download and its
 log `tailwindplus-components-<timestamp>`, which the repository ignores and which no earlier run
 can clobber:
 

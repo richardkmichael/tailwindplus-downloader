@@ -9,7 +9,7 @@
    ```
    jq '.tailwindplus."{Category}"."{Subcategory}"."{Group}"."{Component}".snippets[]
      | select(.name == "html" and .mode == "system" and .version == 4)
-     | .code' --raw-output tailwindplus-components-*.json
+     | .code' --raw-output ~/.local/share/tailwindplus-downloader/components.json
    ```
    Framework values: `html`, `react`, `vue`. Mode values: `system`, `light`, `dark`.
    Prefer `system` and version `4`; adjust to match the project or ask the user if unclear.

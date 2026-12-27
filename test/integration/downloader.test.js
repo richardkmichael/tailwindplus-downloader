@@ -88,6 +88,14 @@ function writeSession(cookies) {
 // Makes the downloader take its pipes for a terminal, so that it prompts and reads key presses.
 const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout.isTTY = true;';
 
+// The newest file with a dated default name in the current directory of the runs.
+function newestInWorkDir(extension) {
+  return fs.readdirSync(workDir)
+    .filter(name => name.startsWith('tailwindplus-components-') && name.endsWith(extension))
+    .sort()
+    .at(-1) ?? 'none';
+}
+
 /**
  * Runs the downloader against the fake site and collects what it produced.  Each option is passed
  * once: yargs collects a repeated option into an array.
@@ -95,14 +103,15 @@ const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout
  * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
  * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', extraArgs = [], answers = null, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), credentials = inWorkDir('credentials.json'), baseUrl = site.url, workers = 3, output = 'output.json', dataHome = inWorkDir('data'), extraArgs = [], imports = [], answers = null, onSpawn = null } = {}) {
   const args = [
     ...(answers ? ['--import', TERMINAL_STUB] : []),
+    ...imports.flatMap(module => ['--import', module]),
     DOWNLOADER,
-    `--output=${inWorkDir(output)}`,
+    ...(output ? [`--output=${inWorkDir(output)}`] : []),
     ...extraArgs,
     `--session=${session}`,
-    `--credentials=${inWorkDir('credentials.json')}`,
+    `--credentials=${credentials}`,
     '--log',
     '--debug',
     `--workers=${workers}`,
@@ -112,7 +121,7 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: workDir,
-      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl },
+      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl, XDG_DATA_HOME: dataHome, LOCALAPPDATA: dataHome },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     onSpawn?.(child);
@@ -146,7 +155,8 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
         exitCode,
         signal,
         stderr,
-        log: read(`${path.basename(output, '.json')}.log`) ?? '',
+        stdout,
+        log: read(output ? `${path.basename(output, '.json')}.log` : newestInWorkDir('.log')) ?? '',
         output: outputText ? JSON.parse(outputText) : null
       });
     });
@@ -386,10 +396,12 @@ describe('logging in', () => {
     const { email, password } = site.state.account;
 
     const run = await runDownloader({
+      credentials: 'credentials.json',
       answers: { 'Email:': `${email}\r`, 'Password:': `${password}\r`, 'Save credentials': 'y\r' }
     });
 
     assert.equal(run.exitCode, 0, run.log);
+    assert.ok(run.stdout.includes(`Save credentials to file '${fs.realpathSync(inWorkDir('credentials.json'))}'?`), run.stdout);
     assert.equal(fs.statSync(inWorkDir('credentials.json')).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(fs.readFileSync(inWorkDir('credentials.json'), 'utf8')), { email, password });
   });
@@ -982,6 +994,97 @@ describe('overwriting a directory', () => {
     assert.equal(run.exitCode, 0, run.log);
     assert.ok(fs.existsSync(inWorkDir('components/metadata.json')));
     assert.equal(fs.existsSync(inWorkDir('components/earlier.txt')), false);
+  });
+});
+
+describe('the default location', () => {
+  const inDefault = (name) => inWorkDir(path.join('data', 'tailwindplus-downloader', name));
+  const versionOf = (name) => JSON.parse(fs.readFileSync(inDefault(name), 'utf8')).version;
+
+  test('a new download replaces the last one, which is kept as the previous one', async () => {
+    writeCredentials();
+    const first = await runDownloader({ output: null });
+    assert.equal(first.exitCode, 0, first.log);
+    assertCompleteOutput(JSON.parse(fs.readFileSync(inDefault('components.json'), 'utf8')));
+    assert.equal(fs.existsSync(inDefault('components-previous.json')), false);
+    const firstVersion = versionOf('components.json');
+    const firstDated = newestInWorkDir('.json');
+    const firstLog = newestInWorkDir('.log');
+
+    // Versions are in whole seconds.
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    const second = await runDownloader({ output: null });
+
+    assert.equal(second.exitCode, 0, second.log);
+    assert.equal(versionOf('components-previous.json'), firstVersion);
+    assert.notEqual(versionOf('components.json'), firstVersion);
+    assert.deepEqual(fs.readdirSync(inDefault('.')).sort(),
+      ['components-previous.json', 'components.json', 'components.log']);
+
+    // Until v6, each is also in the current directory, as the same file.
+    for (const [dated, name] of [[firstDated, 'components-previous.json'], [newestInWorkDir('.json'), 'components.json']]) {
+      assert.equal(fs.statSync(inWorkDir(dated)).ino, fs.statSync(inDefault(name)).ino);
+    }
+    assert.equal(fs.statSync(inWorkDir(newestInWorkDir('.log'))).ino, fs.statSync(inDefault('components.log')).ino);
+    assert.equal(fs.readFileSync(inWorkDir(firstLog), 'utf8'), first.log);
+    assert.match(second.log, /Components saved to tailwindplus-components-[-\d]+\.json/);
+    const notice = [
+      'NOTICE: The default file locations will change in v6.',
+      'The components and log have also been saved to:',
+      `  ${inDefault('components.json')}`,
+      `  ${inDefault('components.log')}`,
+      'From v6, they will be saved only there, not in the current directory.',
+      '(Use --output to save to a different path.)'
+    ];
+    assert.ok(second.stderr.includes(`\n${notice.join('\n')}\n`), second.stderr);
+    assert.ok(notice.every(line => second.log.includes(line)), second.log);
+  });
+
+  test('a download that cannot be linked in the current directory is copied there', async () => {
+    writeCredentials();
+    const failingLink = 'data:text/javascript,import fs from "node:fs"; fs.linkSync = () => { throw new Error("no links"); };';
+
+    const run = await runDownloader({ output: null, imports: [failingLink] });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(fs.readFileSync(inWorkDir(newestInWorkDir('.json')), 'utf8'), fs.readFileSync(inDefault('components.json'), 'utf8'));
+    assert.equal(fs.readFileSync(inDefault('components.log'), 'utf8'), run.log);
+  });
+
+  test('a download saved with --output has no other copy and no notice', async () => {
+    writeCredentials();
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(newestInWorkDir('.json'), 'none');
+    assert.equal(fs.existsSync(inWorkDir('data')), false);
+    assert.doesNotMatch(run.log + run.stderr, /NOTICE/);
+  });
+
+  test('a download with pages missing does not replace a complete one', async () => {
+    writeCredentials();
+    const first = await runDownloader({ output: null });
+    assert.equal(first.exitCode, 0, first.log);
+    const complete = fs.readFileSync(inDefault('components.json'), 'utf8');
+    site.state.failingPages.set('/plus/ui-blocks/marketing/sections/feature-sections', Infinity);
+
+    const second = await runDownloader({ output: null });
+
+    assert.equal(second.exitCode, 1);
+    assert.equal(fs.readFileSync(inDefault('components.json'), 'utf8'), complete);
+    assert.equal(fs.existsSync(inDefault('components-previous.json')), false);
+    assert.ok(fs.existsSync(inDefault('components-incomplete.json')));
+  });
+
+  test('a run of only some pages is saved in the current directory', async () => {
+    writeCredentials();
+
+    const run = await runDownloader({ output: null, extraArgs: ['--debug-short-test'] });
+
+    assert.equal(run.exitCode, 0, run.stderr);
+    assert.equal(fs.existsSync(inDefault('components.json')), false);
+    assert.ok(fs.readdirSync(workDir).some(name => /^tailwindplus-components-.*\.json$/.test(name)));
   });
 });
 
