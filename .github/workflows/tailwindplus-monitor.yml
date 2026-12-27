@@ -62,10 +62,6 @@ jobs:
 
       - run: npm ci --ignore-scripts
 
-      # The login form is the one interaction that needs a browser, and this job always
-      # logs in: a runner starts with no saved session.
-      - run: npx playwright install --with-deps chromium
-
       # GitHub masks a secret in the job log only where it appears exactly.  An error message
       # can quote or encode it, so those forms are registered as well.  The downloader redacts
       # its own output; this covers whatever reaches the job log another way.
