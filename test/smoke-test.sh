@@ -601,6 +601,21 @@ test_diff_component_counts() {
   check_log_contains "old count reported" "$dir/output.txt" '(1 components)'
   check_log_contains "new count reported" "$dir/output.txt" '(2 components)'
   check_log_contains "delta reported" "$dir/output.txt" '+1'
+  check_log_contains "added component reported" "$dir/output.txt" 'not found in old file'
+
+  # The same two files the other way round: the component is now missing from the new one.
+  # shellcheck disable=SC2016 # $1..$4 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=new.json --new-file=old.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "removed.txt"
+
+  check_log_contains "removed component reported" "$dir/removed.txt" 'not found in new file'
+  check_log_contains "summary counts the removal" "$dir/removed.txt" '1 component compared: 0 changed, 0 added, 1 removed'
+
+  if grep -q 'Processing' "$dir/removed.txt"; then
+    fail "progress is not shown without --verbose"
+  else
+    pass "progress is not shown without --verbose"
+  fi
 
   [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
 }

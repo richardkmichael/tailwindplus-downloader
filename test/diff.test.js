@@ -14,6 +14,10 @@ import {
   getComparisons,
   getComponentPaths,
   getComponentPathsAtFormat,
+  pairComponents,
+  compareTrees,
+  countResults,
+  summarize,
   collectModes,
   skipReason,
   SKIP_NO_MODES,
@@ -263,6 +267,84 @@ describe('getComponentPathsAtFormat', () => {
 
     assert.equal(all.length, 2);
     assert.ok(atFormat.every(path => all.includes(path)));
+  });
+});
+
+describe('pairComponents', () => {
+  const tree = (...names) => ({ Marketing: { Sections: { Heroes: Object.fromEntries(names.map(name => [name, { name }])) } } });
+
+  test('pairs a component with itself, and leaves the missing side undefined', () => {
+    const pairs = pairComponents(tree('Kept', 'Removed'), tree('Added', 'Kept'));
+
+    assert.deepEqual(pairs.map(({ path, oldComponent, newComponent }) => [path.at(-1), oldComponent?.name, newComponent?.name]), [
+      ['Added', undefined, 'Added'],
+      ['Kept', 'Kept', 'Kept'],
+      ['Removed', 'Removed', undefined]
+    ]);
+  });
+
+  test('finds a component whose whole category is gone', () => {
+    const [pair] = pairComponents(tree('Removed'), {});
+    assert.deepEqual(pair.path, ['Marketing', 'Sections', 'Heroes', 'Removed']);
+    assert.equal(pair.newComponent, undefined);
+  });
+});
+
+describe('compareTrees', () => {
+  const html = (code, mode = 'light') => ({ name: 'html', version: 4, mode, code });
+  const tree = (named) => ({ Marketing: { Sections: { Heroes: Object.fromEntries(
+    Object.entries(named).map(([name, snippets]) => [name, { name, snippets }])) } } });
+  const compare = (before, after) => {
+    const results = compareTrees(tree(before), tree(after), getComparisons({ tw: '4', framework: 'html' }, {}, {}, ['light', 'dark']));
+    return { results, byName: Object.fromEntries(results.map(result => [result.path.at(-1), result])) };
+  };
+
+  test('gives each component one status, and counts them', () => {
+    const { results, byName } = compare(
+      { Same: [html('a')], Changed: [html('a')], Removed: [html('a')], Unreached: [html('a', 'system')] },
+      { Same: [html('a')], Changed: [html('b')], Added: [html('a')], Unreached: [html('b', 'system')] }
+    );
+
+    assert.deepEqual(Object.fromEntries(Object.entries(byName).map(([name, { status }]) => [name, status])),
+      { Same: 'same', Changed: 'changed', Added: 'added', Removed: 'removed', Unreached: 'skipped' });
+    assert.equal(byName.Unreached.reason, SKIP_NOT_PRESENT);
+    assert.deepEqual(countResults(results), { compared: 2, changed: 1, added: 1, removed: 1 });
+  });
+
+  test('names the format that changed, or that one side is missing', () => {
+    const { byName } = compare(
+      { One: [html('a'), html('a', 'dark')], Two: [html('a')] },
+      { One: [html('a'), html('b', 'dark')], Two: [html('a', 'dark')] }
+    );
+    const outcomes = ({ formats }) => formats.map(({ comparison, outcome }) => [comparison.to.mode, outcome]);
+
+    assert.deepEqual(outcomes(byName.One), [['light', 'same'], ['dark', 'different']]);
+    assert.deepEqual(outcomes(byName.Two), [['light', 'missing-new'], ['dark', 'missing-old']]);
+  });
+
+  test('an empty snippet is present, not missing', () => {
+    const { byName } = compare({ One: [html('')] }, { One: [html('a')] });
+    assert.deepEqual(byName.One.formats.map(({ outcome }) => outcome), ['different']);
+  });
+});
+
+describe('summarize', () => {
+  const none = { compared: 0, changed: 0, added: 0, removed: 0, diffs: 0 };
+
+  test('says so when nothing differs', () => {
+    assert.equal(summarize({ ...none, compared: 657 }),
+      '657 components compared: 0 changed, 0 added, 0 removed.\nTailwindPlus components are identical.');
+  });
+
+  test('counts what differs, and never calls it identical', () => {
+    assert.equal(summarize({ compared: 1, changed: 1, added: 2, removed: 3, diffs: 18 }),
+      '1 component compared: 1 changed, 2 added, 3 removed.\nGenerated 18 diff files in \'diffs/\' directory.');
+    assert.doesNotMatch(summarize({ ...none, compared: 5, removed: 1 }), /identical/);
+  });
+
+  test('a run that reached no component compared nothing', () => {
+    assert.match(summarize(none), /Nothing was compared/);
+    assert.doesNotMatch(summarize({ ...none, removed: 1 }), /Nothing was compared/);
   });
 });
 
