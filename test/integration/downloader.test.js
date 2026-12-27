@@ -3,9 +3,6 @@
 // These cover what the smoke suite can only cover with a real account: logging in, restoring and
 // replacing a session, re-authenticating mid-run, and how failed requests end a run.  They need
 // no network beyond loopback and no credentials.
-//
-// Logging in drives Chromium through the login form, so a test that logs in is skipped where
-// Chromium is not installed.  Tests that start from a saved session run everywhere.
 
 import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,18 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { chromium } from 'playwright';
-
 import { startFakeSite } from './fake-site.js';
-
-const BROWSER_SKIP = fs.existsSync(chromium.executablePath()) ? false : 'Chromium is not installed';
-
-/**
- * A test that logs in, and so needs Chromium.
- */
-function browserTest(name, fn) {
-  test(name, { skip: BROWSER_SKIP }, fn);
-}
 
 const DOWNLOADER = fileURLToPath(new URL('../../tailwindplus-downloader.js', import.meta.url));
 
@@ -109,7 +95,7 @@ const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout
  * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
  * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', extraArgs = [], env = {}, answers = null, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', extraArgs = [], answers = null, onSpawn = null } = {}) {
   const args = [
     ...(answers ? ['--import', TERMINAL_STUB] : []),
     DOWNLOADER,
@@ -126,7 +112,7 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: workDir,
-      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl, ...env },
+      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     onSpawn?.(child);
@@ -192,7 +178,7 @@ function assertCompleteOutput(output) {
 }
 
 describe('logging in', () => {
-  browserTest('a run with credentials and no session logs in, saves the session and downloads every format', async () => {
+  test('a run with credentials and no session logs in, saves the session and downloads every format', async () => {
     writeCredentials();
 
     const run = await runDownloader();
@@ -206,9 +192,13 @@ describe('logging in', () => {
     assert.ok(names.includes('tailwind_plus_session'));
     assert.ok(names.includes('XSRF-TOKEN'));
     assert.deepEqual(saved.origins, []);
+
+    // The session authenticates the account, so only its owner may read it.
+    assert.equal(fs.statSync(inWorkDir('session.json')).mode & 0o777, 0o600);
+    assert.equal(fs.readdirSync(workDir).filter(name => name.endsWith('.tmp')).length, 0);
   });
 
-  browserTest('the account format is restored when the run ends', async () => {
+  test('the account format is restored when the run ends', async () => {
     writeCredentials();
     site.state.format = 'vue-v3-dark';
 
@@ -218,28 +208,57 @@ describe('logging in', () => {
     assert.equal(site.state.format, 'vue-v3-dark');
   });
 
-  browserTest('the password never appears in the log', async () => {
+  test('the password never appears in the log', async () => {
     writeCredentials();
 
     const run = await runDownloader();
 
     assert.equal(run.exitCode, 0, run.log);
-    assert.ok(!run.log.includes(site.state.account.password));
+    assert.ok(!(run.log + run.stderr).includes(site.state.account.password));
   });
 
-  browserTest('bad credentials fail a non-interactive run without saving a session', async () => {
+  test('bad credentials fail a non-interactive run naming the reason the site gave, without saving a session', async () => {
     writeCredentials('wrong password');
 
     const run = await runDownloader();
 
     assert.equal(run.exitCode, 1);
-    assert.match(run.log, /Login failed: bad credentials/);
+    assert.match(run.log, /Login failed: These credentials do not match our records\./);
     assert.equal(site.state.logins, 0);
     assert.equal(fs.existsSync(inWorkDir('session.json')), false);
     assert.equal(run.output, null);
   });
 
-  browserTest('the session a login saves is used by the next run, which does not log in', async () => {
+  test('a rejected login whose reason cannot be read says so', async () => {
+    writeCredentials('wrong password');
+    // The login page is loaded for the form, and again for the reason.
+    site.state.beforeRequest = (route, state) => {
+      if (route === 'GET /plus/login' && state.loginAttempts === 1) {
+        state.loginPageStatus = 503;
+      }
+    };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login failed: the reason could not be read \(HTTP 503\)/);
+  });
+
+  test('a rejected login can be tried again with other credentials', async () => {
+    writeCredentials('wrong password');
+    const { email, password } = site.state.account;
+
+    const run = await runDownloader({
+      answers: { 'Try again': '\r', 'Email:': `${email}\r`, 'Password:': `${password}\r`, 'Save credentials': 'n\r' }
+    });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.loginAttempts, 2);
+    assert.match(run.log, /password matches prompt/);
+    assertCompleteOutput(run.output);
+  });
+
+  test('the session a login saves is used by the next run, which does not log in', async () => {
     writeCredentials();
     const first = await runDownloader();
     assert.equal(first.exitCode, 0, first.log);
@@ -253,7 +272,7 @@ describe('logging in', () => {
     assertCompleteOutput(second.output);
   });
 
-  browserTest('the login asks the site to remember the session, as its own form does', async () => {
+  test('the login asks the site to remember the session, as its own form does', async () => {
     writeCredentials();
 
     const run = await runDownloader();
@@ -263,7 +282,7 @@ describe('logging in', () => {
     assert.ok(saved.cookies.some(cookie => cookie.name.startsWith('remember_web_')));
   });
 
-  browserTest('the old session\'s cookie the site deletes at login is not saved', async () => {
+  test('the old session\'s cookie the site deletes at login is not saved', async () => {
     writeCredentials();
 
     const run = await runDownloader();
@@ -275,7 +294,7 @@ describe('logging in', () => {
     assert.ok(saved.cookies.every(cookie => cookie.value !== 'deleted'));
   });
 
-  browserTest('a login form answered with an error status fails the run and names the status', async () => {
+  test('a login form answered with an error status fails the run and names the status', async () => {
     writeCredentials();
     site.state.loginStatus = 429;
 
@@ -286,7 +305,7 @@ describe('logging in', () => {
     assert.equal(fs.existsSync(inWorkDir('session.json')), false);
   });
 
-  browserTest('a login form answered with 200 rather than a redirect fails the run', async () => {
+  test('a login form answered with 200 rather than a redirect fails the run', async () => {
     writeCredentials();
     site.state.loginStatus = 200;
 
@@ -296,7 +315,7 @@ describe('logging in', () => {
     assert.match(run.log, /Login form returned HTTP 200/);
   });
 
-  browserTest('a login page answered with an error fails the run and names the status', async () => {
+  test('a login page answered with an error fails the run and names the status', async () => {
     writeCredentials();
     site.state.loginPageStatus = 503;
 
@@ -306,23 +325,6 @@ describe('logging in', () => {
     assert.match(run.log, /Login page returned HTTP 503/);
     assert.equal(site.state.loginAttempts, 0);
   });
-
-  for (const [element, script, message] of [
-    ['a password field', 'form.password.disabled = true', /Login form could not be filled in/],
-    ['a button', 'form.querySelector("button").disabled = true', /Login form could not be submitted/]
-  ]) {
-    browserTest(`a login form with ${element} that stays disabled fails the run without revealing the password`, async () => {
-      writeCredentials();
-      site.state.loginPageScript = script;
-
-      const run = await runDownloader();
-
-      assert.equal(run.exitCode, 1);
-      assert.match(run.log, message);
-      assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
-      assert.ok(!(run.log + run.stderr).includes(site.state.account.password));
-    });
-  }
 
   test('a credentials file that is not valid JSON is reported without quoting it', async () => {
     fs.writeFileSync(inWorkDir('credentials.json'), '{"password":correct-horse}');
@@ -334,37 +336,21 @@ describe('logging in', () => {
     assert.doesNotMatch(run.log + run.stderr, /correct/);
   });
 
-  // The form follows the redirect back to the login page, which shows no error, so the browser
-  // cannot tell this from a login still in progress.
-  browserTest('a login the site accepts without creating a session fails the run', async () => {
+  test('a login the site accepts without creating a session fails the run', async () => {
     writeCredentials();
     site.state.acceptWithoutSession = true;
 
     const run = await runDownloader();
 
     assert.equal(run.exitCode, 1);
-    assert.match(run.log, /Login did not complete within 15000ms/);
+    assert.match(run.log, /Login was accepted, but the session it created is not authenticated/);
     assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
     assert.equal(fs.existsSync(inWorkDir('session.json')), false);
   });
 
-  // The form follows the login redirect to /plus, so the check is the second request for it.
-  browserTest('a new session the site reports as logged out fails the run and is not saved', async () => {
+  test('a new session that cannot be verified because of a server error is kept, with a warning', async () => {
     writeCredentials();
-    let checks = 0;
-    site.state.expireSessionsWhen = (route, state) => route === 'GET /plus' && state.logins > 0 && ++checks === 2;
-
-    const run = await runDownloader();
-
-    assert.equal(run.exitCode, 1);
-    assert.match(run.log, /the session it created is not authenticated/);
-    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
-  });
-
-  browserTest('a new session that cannot be verified because of a server error is kept, with a warning', async () => {
-    writeCredentials();
-    // The form follows the login redirect to /plus, so the check is the second request for it.
-    site.state.onLogin = (state) => state.failingPages.set('/plus', 2);
+    site.state.onLogin = (state) => state.failingPages.set('/plus', 1);
 
     const run = await runDownloader();
 
@@ -374,7 +360,7 @@ describe('logging in', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('a session path in a directory that does not exist is created', async () => {
+  test('a session path in a directory that does not exist is created', async () => {
     writeCredentials();
 
     const run = await runDownloader({ session: inWorkDir('config/twp/session.json') });
@@ -383,7 +369,7 @@ describe('logging in', () => {
     assert.ok(fs.existsSync(inWorkDir('config/twp/session.json')));
   });
 
-  browserTest('a session that cannot be saved does not fail the run', async () => {
+  test('a session that cannot be saved does not fail the run', async () => {
     writeCredentials();
     fs.mkdirSync(inWorkDir('session.json'));
 
@@ -394,7 +380,7 @@ describe('logging in', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('credentials that cannot be saved do not fail the run', async () => {
+  test('credentials that cannot be saved do not fail the run', async () => {
     fs.mkdirSync(inWorkDir('credentials.json'));
     const { email, password } = site.state.account;
 
@@ -425,7 +411,7 @@ describe('logging in', () => {
     const run = await runDownloader({ baseUrl: unreachable });
 
     assert.equal(run.exitCode, 1);
-    assert.match(run.log, /Request to .*\/plus failed: .*ECONNREFUSED/);
+    assert.match(run.log, /GET .*\/plus failed: .*ECONNREFUSED/);
     assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
     assert.equal(fs.existsSync(inWorkDir('session.json')), false);
   });
@@ -433,7 +419,7 @@ describe('logging in', () => {
 
 // Paths are logged, so a secret in one shows what happens to a secret in any message.
 describe('redacting secrets', () => {
-  browserTest('the email and password are replaced wherever they are logged', async () => {
+  test('the email and password are replaced wherever they are logged', async () => {
     writeCredentials();
     const { email, password } = site.state.account;
 
@@ -445,25 +431,13 @@ describe('redacting secrets', () => {
     assert.ok(!run.log.includes(password));
   });
 
-  browserTest('the log says that the login form holds the credentials that were loaded', async () => {
+  test('the log says that the login request holds the credentials that were loaded', async () => {
     writeCredentials();
 
     const run = await runDownloader();
 
     assert.equal(run.exitCode, 0, run.log);
-    assert.match(run.log, /Login form: email matches credentials file, password matches credentials file/);
-  });
-
-  browserTest('the log says when the login form holds something else, without showing either value', async () => {
-    writeCredentials();
-    site.state.loginPageScript = 'form.password.addEventListener("input", () => { form.password.value = "altered"; })';
-
-    const run = await runDownloader();
-
-    assert.equal(run.exitCode, 1);
-    assert.match(run.log, /Login form: email matches credentials file, password DIFFERS from credentials file/);
-    assert.ok(!(run.log + run.stderr).includes(site.state.account.password));
-    assert.doesNotMatch(run.log + run.stderr, /altered/);
+    assert.match(run.log, /Login request: email matches credentials file, password matches credentials file/);
   });
 
   test('a session cookie is replaced wherever it is logged', async () => {
@@ -480,8 +454,10 @@ describe('redacting secrets', () => {
     writeCredentials();
     const { password } = site.state.account;
 
-    // The browser is not found, and the error names the path it was looked for at.
-    const run = await runDownloader({ env: { PLAYWRIGHT_BROWSERS_PATH: inWorkDir(password) } });
+    // The file cannot be read, and the error names its path.
+    const urlFile = inWorkDir(password);
+    fs.writeFileSync(urlFile, '', { mode: 0o000 });
+    const run = await runDownloader({ extraArgs: [`--debug-url-file=${urlFile}`] });
 
     assert.equal(run.exitCode, 1);
     assert.match(run.stderr, /\[FATAL\].*\[REDACTED password, matches credentials file\]/s);
@@ -513,7 +489,7 @@ describe('restoring a session', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('a session the site no longer recognises is replaced by a fresh login', async () => {
+  test('a session the site no longer recognises is replaced by a fresh login', async () => {
     writeCredentials();
     writeSession({ tailwind_plus_session: 'ended', 'XSRF-TOKEN': 'stale' });
 
@@ -523,7 +499,7 @@ describe('restoring a session', () => {
     assert.equal(site.state.logins, 1);
   });
 
-  browserTest('an unreadable session file leads to a fresh login rather than a crash', async () => {
+  test('an unreadable session file leads to a fresh login rather than a crash', async () => {
     writeCredentials();
     fs.writeFileSync(inWorkDir('session.json'), '{"cookies":[{"value":secret-cookie}]}');
 
@@ -535,7 +511,7 @@ describe('restoring a session', () => {
     assert.equal(site.state.logins, 1);
   });
 
-  browserTest('a session file without a cookie list leads to a fresh login rather than a crash', async () => {
+  test('a session file without a cookie list leads to a fresh login rather than a crash', async () => {
     writeCredentials();
     fs.writeFileSync(inWorkDir('session.json'), JSON.stringify({ cookies: 'none' }));
 
@@ -544,6 +520,16 @@ describe('restoring a session', () => {
     assert.equal(run.exitCode, 0, run.log);
     assert.match(run.log, /No session restored: session file has no cookie list/);
     assert.equal(site.state.logins, 1);
+  });
+
+  test('a saved session readable by others is restricted to its owner', async () => {
+    writeSession(site.state.createLoggedInSession());
+    fs.chmodSync(inWorkDir('session.json'), 0o644);
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(fs.statSync(inWorkDir('session.json')).mode & 0o777, 0o600);
   });
 
   test('a cookie in a saved session that a request cannot carry is skipped, not fatal', async () => {
@@ -579,17 +565,7 @@ describe('restoring a session', () => {
     assert.equal(site.state.loginAttempts, 0);
   });
 
-  browserTest('a cookie set during login that a request cannot carry is skipped, not fatal', async () => {
-    writeCredentials();
-    site.state.loginPageScript = 'document.cookie = "browser_set=caf\u20ac; path=/"';
-
-    const run = await runDownloader();
-
-    assert.equal(run.exitCode, 0, run.log);
-    assert.doesNotMatch(run.log, /Could not verify the new session/);
-  });
-
-  browserTest('expired cookies in a saved session are not sent', async () => {
+  test('expired cookies in a saved session are not sent', async () => {
     writeCredentials();
     const cookies = site.state.createLoggedInSession();
     const records = Object.entries(cookies).map(([name, value]) => ({
@@ -605,7 +581,7 @@ describe('restoring a session', () => {
 });
 
 describe('re-authenticating mid-run', () => {
-  browserTest('a session that ends mid-run is restored by a single login shared by every worker', async () => {
+  test('a session that ends mid-run is restored by a single login shared by every worker', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);
 
@@ -619,7 +595,7 @@ describe('re-authenticating mid-run', () => {
 
   // The first pass fetches three pages with three workers, so component page requests 3 to 5 (after
   // the format probe and its check) are in flight together.
-  browserTest('workers that find the session ended at the same time share one login', async () => {
+  test('workers that find the session ended at the same time share one login', async () => {
     writeCredentials();
     site.state.concurrentExpiry = { fromArrival: 3, requests: 3, lateMs: 0 };
 
@@ -630,7 +606,7 @@ describe('re-authenticating mid-run', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('a response on the ended session that arrives after the re-login does not cause another', async () => {
+  test('a response on the ended session that arrives after the re-login does not cause another', async () => {
     writeCredentials();
     site.state.concurrentExpiry = { fromArrival: 3, requests: 3, lateMs: 400 };
 
@@ -641,7 +617,7 @@ describe('re-authenticating mid-run', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('credentials that stop working mid-run abort it, without retrying pages or writing output', async () => {
+  test('credentials that stop working mid-run abort it, without retrying pages or writing output', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);
     site.state.onSessionsExpired = (state) => {
@@ -658,7 +634,7 @@ describe('re-authenticating mid-run', () => {
 
   // The last of the three responses arrives after the re-login has failed, so its worker finds the
   // session ended on its own.
-  browserTest('once the session cannot be restored, nothing logs in again', async () => {
+  test('once the session cannot be restored, nothing logs in again', async () => {
     writeCredentials();
     site.state.concurrentExpiry = { fromArrival: 3, requests: 3, lateMs: 3000 };
     site.state.onSessionsExpired = (state) => {
@@ -672,7 +648,7 @@ describe('re-authenticating mid-run', () => {
     assert.equal(site.state.loginAttempts, 2);
   });
 
-  browserTest('a format that cannot be restored is reported with the format the account is on', async () => {
+  test('a format that cannot be restored is reported with the format the account is on', async () => {
     writeCredentials();
     // The session ends at the fourth format change, which the site therefore never makes.
     site.state.expireSessionsWhen = expireOnce('PUT /plus/ui-blocks/language', 3);
@@ -705,6 +681,22 @@ describe('re-authenticating mid-run', () => {
     assert.doesNotMatch(run.log, /Failed to restore|Could not confirm/);
   });
 
+  test('a re-login that is rejected leaves the working session in use, so the format is restored', async () => {
+    writeSession(site.state.createLoggedInSession());
+    writeCredentials('wrong password');
+    site.state.onFormatChange = (state) => {
+      if (state.formatChanges === 4) {
+        state.anonymousPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 1);
+      }
+    };
+
+    const run = await runDownloader();
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Re-authentication failed: Login failed/);
+    assert.equal(site.state.format, 'react-v4-system');
+  });
+
   // Two workers, three pages: one worker finds the session lost while the other is still reading.
   test('once the session is lost, workers finish the page in hand, take no more, and only then is the format changed', async () => {
     writeSession(site.state.createLoggedInSession());
@@ -725,7 +717,7 @@ describe('re-authenticating mid-run', () => {
     assert.deepEqual(events.slice(-4).map(route => route.split('/').at(-1)), ['feature-sections', 'heroes', 'language', 'heroes']);
   });
 
-  browserTest('the session a mid-run re-login creates is saved for the next run', async () => {
+  test('the session a mid-run re-login creates is saved for the next run', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 3);
 
@@ -737,7 +729,7 @@ describe('re-authenticating mid-run', () => {
     assert.ok(site.state.sessions.get(sessionId)?.user, 'the saved session is live and logged in');
   });
 
-  browserTest('a session that ends just before a format change is re-established, and the run completes', async () => {
+  test('a session that ends just before a format change is re-established, and the run completes', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = expireOnce('PUT /plus/ui-blocks/language', 3);
 
@@ -749,7 +741,7 @@ describe('re-authenticating mid-run', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('a format change that keeps finding the session ended is given up on after the limit', async () => {
+  test('a format change that keeps finding the session ended is given up on after the limit', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = (route) => route === 'PUT /plus/ui-blocks/language';
 
@@ -759,7 +751,7 @@ describe('re-authenticating mid-run', () => {
     assert.match(run.log, /Session still invalid for the format change after 3 re-auth attempt\(s\)/);
   });
 
-  browserTest('a page served without an authenticated user is treated as an ended session', async () => {
+  test('a page served without an authenticated user is treated as an ended session', async () => {
     writeCredentials();
     site.state.anonymousPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 1);
 
@@ -770,7 +762,7 @@ describe('re-authenticating mid-run', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('a session that keeps ending is given up on after the re-authentication limit', async () => {
+  test('a session that keeps ending is given up on after the re-authentication limit', async () => {
     writeCredentials();
     site.state.expireSessionsWhen = (route) => route === FEATURE_SECTIONS;
 
@@ -783,7 +775,7 @@ describe('re-authenticating mid-run', () => {
 });
 
 describe('format changes', () => {
-  browserTest('a format change that fails mid-run still restores the starting format', async () => {
+  test('a format change that fails mid-run still restores the starting format', async () => {
     writeCredentials();
     site.state.format = 'vue-v3-dark';
     site.state.failingFormatChanges.add(3);
@@ -794,7 +786,7 @@ describe('format changes', () => {
     assert.equal(site.state.format, 'vue-v3-dark');
   });
 
-  browserTest('an interrupted run writes no output, restores the starting format and exits 130', async () => {
+  test('an interrupted run writes no output, restores the starting format and exits 130', async () => {
     writeCredentials();
     site.state.format = 'html-v3-light';
     let child = null;
@@ -909,7 +901,7 @@ describe('format changes', () => {
     assert.equal(run.output, null);
   });
 
-  browserTest('an interrupt during a login that is refused exits 130', async () => {
+  test('an interrupt during a login that is refused exits 130', async () => {
     writeCredentials('wrong password');
     let child = null;
     site.state.beforeRequest = async (route) => {
@@ -925,7 +917,7 @@ describe('format changes', () => {
     assert.equal(site.state.loginAttempts, 1);
   });
 
-  browserTest('an interrupt during login stops the run once the login finishes', async () => {
+  test('an interrupt during login stops the run once the login finishes', async () => {
     writeCredentials();
     let child = null;
     site.state.beforeRequest = async (route) => {
@@ -942,7 +934,7 @@ describe('format changes', () => {
     assert.equal(site.state.formatChangeAttempts, 0);
   });
 
-  browserTest('a format change the site rejects fails the run and names the status', async () => {
+  test('a format change the site rejects fails the run and names the status', async () => {
     writeCredentials();
     site.state.formatStatus = 419;
 
@@ -987,7 +979,7 @@ describe('failed pages', () => {
     const run = await runDownloader();
 
     assert.equal(run.exitCode, 1);
-    assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks failed: /);
+    assert.match(run.log, /GET http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks failed: /);
     assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
   });
 
@@ -998,12 +990,12 @@ describe('failed pages', () => {
     const run = await runDownloader();
 
     assert.equal(run.exitCode, 1);
-    assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks\/language failed: /);
+    assert.match(run.log, /PUT http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks\/language failed: /);
     assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
     assert.equal(run.output, null);
   });
 
-  browserTest('a discovery page that fails ends the run, naming the status', async () => {
+  test('a discovery page that fails ends the run, naming the status', async () => {
     writeCredentials();
     site.state.failingPages.set('/plus/ui-blocks', Infinity);
 
@@ -1013,7 +1005,7 @@ describe('failed pages', () => {
     assert.match(run.log, /Request to http:\/\/127\.0\.0\.1:\d+\/plus\/ui-blocks failed with HTTP 500/);
   });
 
-  browserTest('a page that fails transiently is retried and the run completes', async () => {
+  test('a page that fails transiently is retried and the run completes', async () => {
     writeCredentials();
     site.state.failingPages.set('/plus/ui-blocks/marketing/sections/feature-sections', 2);
 
@@ -1023,7 +1015,7 @@ describe('failed pages', () => {
     assertCompleteOutput(run.output);
   });
 
-  browserTest('a page that never succeeds makes the run exit non-zero, naming the page', async () => {
+  test('a page that never succeeds makes the run exit non-zero, naming the page', async () => {
     writeCredentials();
     site.state.failingPages.set('/plus/ui-blocks/marketing/sections/feature-sections', Infinity);
 

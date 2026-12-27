@@ -132,18 +132,11 @@ lasting 400 days, and a new random-name cookie, deleting the old one with `Max-A
 The page loads no CAPTCHA or bot challenge.  Confirmed by reading the login page and its script
 bundle, and by logging in with plain requests.
 
-## No browser is needed to read
+## No browser is needed
 
-Playwright's `APIRequestContext` performs all of this with no browser binary present.  Confirmed by
-running with `PLAYWRIGHT_BROWSERS_PATH` pointed at an empty directory: requests succeeded while
-`chromium.launch` failed because no executable existed.
-
-A browser is launched only for the login form, which is the one interaction that genuinely needs
-one.  The session is then exported with `storageState` and handed to a request context, so a run
-with a valid session never starts a browser at all.
-
-That is also why CI installs no browser: the tests that run without credentials never reach login.
-The scheduled site check installs one, because logging in is the whole point of it.
+Every read is a plain GET of server-rendered HTML, the format change is a PUT and the login is a
+POST, so nothing about the site requires a browser.  Requests carry the session as cookies, and the
+state-changing ones add the XSRF header.
 
 ## Component listings
 
@@ -255,11 +248,6 @@ data.props.subcategory.components.some(c => c.snippet && c.snippet.mode !== null
 Note that the attribute is only fresh on a full load.  After any in-page interaction it still holds
 the original response, so reload before reading it again.
 
-Traces are the other tool, from `--debug-trace`.  In the Playwright trace viewer, turn on absolute
-timestamps so actions and network requests can be lined up against a `--log` file, and use
-right-click on a navigation action to jump to its network requests.  Traces record the login, so
-they contain credentials and session tokens in plaintext -- never commit or share one.
-
 ## What would break this
 
 The site is not a documented API, so it is worth knowing what the tool is exposed to:
@@ -267,7 +255,8 @@ The site is not a documented API, so it is worth knowing what the tool is expose
 - The `data-page` attribute, and the shape of `props.subcategory.components`
 - The format endpoint, its `snippet_lang` spelling, and the CSRF header it requires
 - The account-wide scope of a format change
-- The login form, the only remaining browser interaction
+- The login form's endpoint, its field names, and the redirect that separates acceptance from
+  rejection
 
 A change to any of these surfaces as a failed run rather than as wrong output: setting a format
 re-reads a page and checks every component came back in the format that was asked for, so a request

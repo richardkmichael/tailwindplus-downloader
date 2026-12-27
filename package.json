@@ -21,7 +21,6 @@
     "twp-create-skeleton": "scripts/create-skeleton.sh"
   },
   "dependencies": {
-    "playwright": "^1.65.2",
     "read": "^6.0.0",
     "yargs": "^18.2.0"
   },
@@ -31,7 +30,6 @@
     "globals": "^17.15.0"
   },
   "scripts": {
-    "postinstall": "npx playwright install --with-deps chromium",
     "test": "npm run test:unit && npm run test:integration && npm run smoke-test",
     "lint": "eslint --config eslint.config.cjs \"**/*.js\"",
     "lint:fix": "eslint --config eslint.config.cjs \"**/*.js\" --fix",

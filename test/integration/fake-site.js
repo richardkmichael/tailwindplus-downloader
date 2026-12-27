@@ -1,13 +1,9 @@
 // A local stand-in for the TailwindPlus site, for the integration tests.
 //
 // It serves only what the downloader reads, in the shapes docs/TAILWINDPLUS_ARCHITECTURE.md
-// records: server-rendered Inertia pages behind a Laravel session, a login form, and the
+// records: server-rendered Inertia pages behind a Laravel session, a JSON login form, and the
 // account-wide format endpoint guarded by the XSRF header.  Cookies are set with the same
-// attributes as the live site, Secure included, which browsers accept over loopback.
-//
-// The live login page is a React form.  This one is plain HTML with the same labels and button,
-// which is all the downloader's browser login looks for, and a script that submits it the same
-// way.
+// attributes as the live site, Secure included, which the downloader accepts over loopback.
 //
 // Tests drive it through `site.state` and the options below, and read its counters afterwards.
 
@@ -62,48 +58,8 @@ function escapeAttribute(text) {
     .replaceAll('>', '&gt;');
 }
 
-function renderPage(page, html = '') {
-  return `<!DOCTYPE html><html><body><div id="app" data-page="${escapeAttribute(JSON.stringify(page))}">${html}</div></body></html>`;
-}
-
-/**
- * The login form, with a script that submits it the way the live page's Inertia form does: a JSON
- * POST carrying the XSRF header, after which the page changes its URL to `/plus` on success, or
- * shows the error from the login page it was sent back to.  The page itself never navigates, so
- * a browser driving it sees what it sees on the live site.
- */
-function loginForm(errors, extraScript) {
-  const error = errors.email ? `<p role="alert">${errors.email}</p>` : '';
-  return `<form action="/plus/login">
-    <label for="email">Email</label><input id="email" name="email" type="email" required>
-    <label for="password">Password</label><input id="password" name="password" type="password" required>
-    <div id="errors">${error}</div>
-    <button type="submit">Sign in to account</button>
-  </form>
-  <script>
-    const form = document.querySelector('form');
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const cookie = document.cookie.split('; ').find(part => part.startsWith('XSRF-TOKEN='));
-      const response = await fetch(form.action, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-xsrf-token': decodeURIComponent(cookie ? cookie.slice('XSRF-TOKEN='.length) : '')
-        },
-        body: JSON.stringify({ email: form.email.value, password: form.password.value, remember: true })
-      });
-      const landed = new URL(response.url).pathname;
-      if (landed !== location.pathname) {
-        history.pushState({}, '', landed);
-        document.body.textContent = 'Signed in';
-        return;
-      }
-      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-      document.querySelector('#errors').innerHTML = page.querySelector('#errors')?.innerHTML ?? '';
-    });
-    ${extraScript}
-  </script>`;
+function renderPage(page) {
+  return `<!DOCTYPE html><html><body><div id="app" data-page="${escapeAttribute(JSON.stringify(page))}"></div></body></html>`;
 }
 
 function parseCookies(header = '') {
@@ -163,8 +119,6 @@ export async function startFakeSite({
     // `loginPageStatus`, `loginStatus` and `formatStatus` answer the login page, the login form
     // and the format endpoint with that status instead of serving them.
     //
-    // `loginPageScript` is run by the login page, after the form is on it.
-    //
     // `beforeRequest(route, state)` is awaited before every request is handled, so a test can hold
     // a request back or act at a known point in a run.  `acceptWithoutSession`
     // accepts correct credentials without authenticating the session.
@@ -188,7 +142,6 @@ export async function startFakeSite({
     // `fromArrival` on it holds `requests` of them, ends every session, and releases them all, the
     // last one `lateMs` later, by which time the first has logged in again.
     loginPageStatus: null,
-    loginPageScript: '',
     beforeRequest: null,
     concurrentExpiry: null,
     onLogin: null,
@@ -428,8 +381,7 @@ export async function startFakeSite({
     }
     const errors = session.flashedErrors;
     session.flashedErrors = {};
-    const page = { component: 'Login', url: '/plus/login', version: 'fake-version', props: { errors, auth: null } };
-    return respond(response, session, 200, { body: renderPage(page, loginForm(errors, state.loginPageScript)) });
+    return respond(response, session, 200, { body: inertia('Login', session, { errors }) });
   }
 
   /**

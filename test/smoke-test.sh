@@ -8,18 +8,11 @@
 # neither is present, so this suite runs in CI without exposing an account —
 # covering argument handling, the abort paths and the diff tool.
 #
-# Usage: bash test/smoke-test.sh [--trace] [filter]
+# Usage: bash test/smoke-test.sh [filter]
 #
 # With no arguments, all tests run.  With a filter, only tests whose names
 # contain the filter substring are run (case-sensitive).
 # Example: bash test/smoke-test.sh "auth"
-#
-# --trace  Pass --debug-trace to every downloader invocation.  Requires a
-#          filter — tracing a full run is not allowed.  Intended for
-#          diagnosing a specific failing test:
-#            bash test/smoke-test.sh --trace "dir: output with --log"
-#          WARNING: trace files record all browser activity, including login
-#          credentials and session tokens in plaintext.  Do not share them.
 
 set -o nounset
 set -o pipefail
@@ -30,11 +23,8 @@ ROOT_DIR="$SCRIPT_DIR/.."
 cd "$ROOT_DIR"
 
 FILTER=""
-TRACE=false
 for arg in "$@"; do
-  if [[ "$arg" == "--trace" ]]; then
-    TRACE=true
-  elif [[ "$arg" == --* ]]; then
+  if [[ "$arg" == --* ]]; then
     echo "Unknown option: $arg" >&2
     exit 1
   else
@@ -42,17 +32,8 @@ for arg in "$@"; do
   fi
 done
 
-if $TRACE && [[ -z "$FILTER" ]]; then
-  echo "--trace requires a filter to avoid generating traces for every test." >&2
-  echo "Example: bash test/smoke-test.sh --trace \"dir: output with --log\"" >&2
-  exit 1
-fi
-
-# Wrapper that appends --debug-trace when --trace is active.
-TRACE_ARGS=()
-$TRACE && TRACE_ARGS=("--debug-trace")
 downloader() {
-  node "$ROOT_DIR/tailwindplus-downloader.js" "$@" "${TRACE_ARGS[@]+"${TRACE_ARGS[@]}"}"
+  node "$ROOT_DIR/tailwindplus-downloader.js" "$@"
 }
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -115,7 +96,7 @@ run_and_interrupt() {
   local logfile="$3"
   shift 3
 
-  node "$ROOT_DIR/tailwindplus-downloader.js" "$@" "${TRACE_ARGS[@]+"${TRACE_ARGS[@]}"}" > /dev/null 2>&1 &
+  node "$ROOT_DIR/tailwindplus-downloader.js" "$@" > /dev/null 2>&1 &
   local pid=$!
 
   local waited=0
@@ -509,8 +490,7 @@ test_dir_default_path() {
       "$ROOT_DIR/tailwindplus-downloader.js" \
       --debug-url-file="$ROOT_DIR/$ONE_URL_FILE" \
       --output-format=dir \
-      "${auth_args[@]+"${auth_args[@]}"}" \
-      "${TRACE_ARGS[@]+"${TRACE_ARGS[@]}"}"
+      "${auth_args[@]+"${auth_args[@]}"}"
 
   [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
 }
@@ -686,7 +666,7 @@ test_options_reach_the_run() {
   check_log_contains "retries carried through" "$dir/config.json" '"retries": 7'
   check_log_contains "workers carried through" "$dir/config.json" '"workers": 3'
   check_log_contains "overwrite carried through" "$dir/config.json" '"overwrite": true'
-  check_log_contains "unset options listed" "$dir/config.json" '"debugTrace": null'
+  check_log_contains "unset options listed" "$dir/config.json" '"debugUrlFile": null'
 
   [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
 }
