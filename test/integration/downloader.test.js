@@ -380,6 +380,20 @@ describe('logging in', () => {
     assertCompleteOutput(run.output);
   });
 
+  test('saved credentials are readable by their owner only', async () => {
+    fs.writeFileSync(inWorkDir('credentials.json'), '{}');
+    fs.chmodSync(inWorkDir('credentials.json'), 0o644);
+    const { email, password } = site.state.account;
+
+    const run = await runDownloader({
+      answers: { 'Email:': `${email}\r`, 'Password:': `${password}\r`, 'Save credentials': 'y\r' }
+    });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(fs.statSync(inWorkDir('credentials.json')).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(inWorkDir('credentials.json'), 'utf8')), { email, password });
+  });
+
   test('credentials that cannot be saved do not fail the run', async () => {
     fs.mkdirSync(inWorkDir('credentials.json'));
     const { email, password } = site.state.account;

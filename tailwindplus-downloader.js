@@ -1715,7 +1715,9 @@ class TailwindPlusDownloader {
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
       try {
-        fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));
+        // The mode applies only to a file this creates, so an existing one is restricted as well.
+        fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2), { mode: 0o600 });
+        fs.chmodSync(this.credentials, 0o600);
         this.logger.info(`Credentials saved to ${this.credentials}`);
       } catch (error) {
         this.logger.warn(`Could not save the credentials to ${this.credentials}: ${error.message}`);
