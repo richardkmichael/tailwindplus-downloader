@@ -706,6 +706,25 @@ test_repeated_option_rejected() {
   [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
 }
 
+# A value that is not a number is parsed as NaN, which every comparison treats as out of range.
+test_non_numeric_option_rejected() {
+  local dir="$RUN_DIR/21-non-numeric-option"
+  mkdir -p "$dir"
+  local fail_before=$FAIL
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "notty" bash -c 'node "$1" --show-config --workers=abc > "$2" 2>&1' \
+    _ "$ROOT_DIR/tailwindplus-downloader.js" "$dir/workers.txt"
+  check_log_contains "explains --workers" "$dir/workers.txt" 'workers must be a positive number'
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "notty" bash -c 'node "$1" --show-config --retries=abc > "$2" 2>&1' \
+    _ "$ROOT_DIR/tailwindplus-downloader.js" "$dir/retries.txt"
+  check_log_contains "explains --retries" "$dir/retries.txt" 'retries must be a number'
+
+  [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
+}
+
 test_diff_file_needs_formats() {
   local dir="$RUN_DIR/19-diff-file-formats"
   mkdir -p "$dir"
@@ -746,6 +765,7 @@ TESTS=(
   "options reach the run|test_options_reach_the_run"
   "diff: --file needs a format pair|test_diff_file_needs_formats"
   "repeated option rejected|test_repeated_option_rejected"
+  "non-numeric option rejected|test_non_numeric_option_rejected"
 )
 
 echo -e "${BOLD}=== TailwindPlus Downloader Smoke Tests ===${NC}"

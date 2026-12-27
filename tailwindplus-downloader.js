@@ -2240,11 +2240,14 @@ function parseArgs() {
       }
 
       // Validate workers bounds
-      if (argv.workers <= 0) {
+      if (!(argv.workers > 0)) {
         throw new Error('workers must be a positive number');
       }
       if (argv.workers > 50) {
         throw new Error('workers should not exceed 50 to prevent resource exhaustion');
+      }
+      if (Number.isNaN(argv.retries)) {
+        throw new Error('retries must be a number');
       }
       if (argv.debugUrlFile && !fs.existsSync(argv.debugUrlFile)) {
         throw new Error(`URL file not found: ${argv.debugUrlFile}`);
