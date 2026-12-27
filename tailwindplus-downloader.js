@@ -787,18 +787,30 @@ class TailwindPlusDownloader {
    * @param {Object} options - Options for `read`
    * @returns {Promise<string>} The answer
    * @throws {InterruptedError} When interrupted, before or during the prompt
+   * @throws {DownloaderError} When the input ends without an answer
    */
   async _prompt(options) {
     this._stopIfInterrupted();
 
+    // `read` never settles when the input ends, as Ctrl-D makes it, and with nothing left to wait for
+    // the process would exit 0.  Reading an answer pauses the input as well, but has settled by the
+    // time the check runs.
+    let onPause;
+    const inputEnded = new Promise((_resolve, reject) => {
+      onPause = () => setImmediate(() => reject(new DownloaderError('Input ended before the prompt was answered')));
+      process.stdin.once('pause', onPause);
+    });
+
     let answer;
     try {
-      answer = await read(options);
+      answer = await Promise.race([read(options), inputEnded]);
     } catch (error) {
       if (error.message !== 'canceled') {
         throw error;
       }
       this.interrupted = true;
+    } finally {
+      process.stdin.off('pause', onPause);
     }
 
     this._stopIfInterrupted();

@@ -818,6 +818,13 @@ describe('format changes', () => {
     });
   }
 
+  test('Ctrl-D at a prompt fails the run', async () => {
+    const run = await runDownloader({ answers: { 'Email:': '\x04' } });
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Input ended before the prompt was answered/);
+  });
+
   test('Ctrl-C at the overwrite prompt stops the run and keeps the file', async () => {
     fs.writeFileSync(inWorkDir('output.json'), '{"kept":true}');
 
