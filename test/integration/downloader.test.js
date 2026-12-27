@@ -109,7 +109,7 @@ const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout
  * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
  * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', extraArgs = [], answers = null, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url, workers = 3, output = 'output.json', extraArgs = [], env = {}, answers = null, onSpawn = null } = {}) {
   const args = [
     ...(answers ? ['--import', TERMINAL_STUB] : []),
     DOWNLOADER,
@@ -126,7 +126,7 @@ function runDownloader({ session = inWorkDir('session.json'), baseUrl = site.url
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: workDir,
-      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl },
+      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl, ...env },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     onSpawn?.(child);
@@ -428,6 +428,44 @@ describe('logging in', () => {
     assert.match(run.log, /Request to .*\/plus failed: .*ECONNREFUSED/);
     assert.doesNotMatch(run.log + run.stderr, /\[FATAL\]|Unexpected error/);
     assert.equal(fs.existsSync(inWorkDir('session.json')), false);
+  });
+});
+
+// Paths are logged, so a secret in one shows what happens to a secret in any message.
+describe('redacting secrets', () => {
+  browserTest('the email and password are replaced wherever they are logged', async () => {
+    writeCredentials();
+    const { email, password } = site.state.account;
+
+    const run = await runDownloader({ session: inWorkDir(`${email} ${password}.json`) });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.ok(run.log.includes('[REDACTED email, matches credentials file] [REDACTED password, matches credentials file].json'), run.log);
+    assert.ok(!run.log.includes(email));
+    assert.ok(!run.log.includes(password));
+  });
+
+  test('a session cookie is replaced wherever it is logged', async () => {
+    const cookies = site.state.createLoggedInSession();
+    writeSession(cookies);
+
+    const run = await runDownloader({ output: `${cookies.tailwind_plus_session}.json` });
+
+    assert.match(run.log, /Starting download to .*\[REDACTED session cookie\]\.json/);
+    assert.ok(!run.log.includes(cookies.tailwind_plus_session));
+  });
+
+  test('a crash does not reveal the password', async () => {
+    writeCredentials();
+    const { password } = site.state.account;
+
+    // The browser is not found, and the error names the path it was looked for at.
+    const run = await runDownloader({ env: { PLAYWRIGHT_BROWSERS_PATH: inWorkDir(password) } });
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.stderr, /\[FATAL\].*\[REDACTED password, matches credentials file\]/s);
+    assert.match(run.log, /Unexpected error.*\[REDACTED password, matches credentials file\]/s);
+    assert.ok(!(run.log + run.stderr).includes(password));
   });
 });
 

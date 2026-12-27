@@ -4,6 +4,7 @@ import { chromium, request } from 'playwright';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
+import { inspect } from 'util';
 import { read } from 'read';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
@@ -53,11 +54,99 @@ const LogLevel = {
   ERROR: 4
 };
 
+// Where credentials came from, worded for log messages.
+const CREDENTIAL_SOURCES = { file: 'credentials file', prompt: 'prompt' };
+
 // Conventional exit code for a process ended by SIGINT: 128 + the signal number.
 const INTERRUPT_EXIT_CODE = 130;
 
 // A run that finished but skipped pages it could not download.
 const INCOMPLETE_EXIT_CODE = 1;
+
+// Shorter values are not redacted: they would match unrelated text, and a cookie that short is a
+// flag rather than a credential.
+const MIN_SECRET_LENGTH = 4;
+const MIN_COOKIE_SECRET_LENGTH = 16;
+
+// Request headers that carry the session, as Playwright lists them in an error's call log.  They are
+// redacted by name because the site can replace their values at any response.
+const SESSION_HEADERS = /\b((?:set-)?cookie|x-xsrf-token): \S[^\n]*/gi;
+
+/**
+ * Replaces the secrets a run has loaded with labels, in everything it prints.
+ *
+ * This is a safety net for text the downloader did not write, such as a library's error message.  A
+ * value is recognised only when it is exactly one that was loaded, which is what the label's
+ * "matches" states; a secret must still never be logged deliberately.
+ */
+class Redactor {
+  constructor() {
+    this._labels = new Map();
+    this._pattern = null;
+  }
+
+  /**
+   * Adds the login credentials.
+   *
+   * @param {{email: string, password: string, source: string}} credentials - Loaded credentials
+   */
+  addCredentials({ email, password, source }) {
+    this._add(email, `[REDACTED email, matches ${source}]`, MIN_SECRET_LENGTH);
+    this._add(password, `[REDACTED password, matches ${source}]`, MIN_SECRET_LENGTH);
+  }
+
+  /**
+   * Adds the values of a session's cookies.
+   *
+   * @param {Object[]} cookies - Cookie records
+   */
+  addCookies(cookies) {
+    for (const { value } of cookies) {
+      this._add(value, '[REDACTED session cookie]', MIN_COOKIE_SECRET_LENGTH);
+    }
+  }
+
+  _add(value, label, minLength) {
+    if (value.length < minLength) {
+      return;
+    }
+
+    // As it is, and as it reads once quoted in JSON, inspected by Node, or put in a URL.  A cookie
+    // may already be URL-encoded, so it is also matched decoded.
+    const forms = [value, JSON.stringify(value).slice(1, -1), inspect(value).slice(1, -1)];
+    for (const convert of [encodeURIComponent, decodeURIComponent]) {
+      try {
+        forms.push(convert(value));
+      } catch {
+        // Not convertible, so it cannot appear in that form.
+      }
+    }
+    for (const form of forms) {
+      this._labels.set(form, label);
+    }
+
+    // One pattern, longest first, so a secret that contains another is replaced whole, and a label
+    // is never itself searched for a secret.
+    const alternatives = [...this._labels.keys()]
+      .sort((a, b) => b.length - a.length)
+      .map(form => form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    this._pattern = new RegExp(alternatives.join('|'), 'g');
+  }
+
+  /**
+   * @param {string} text - Text about to be printed
+   * @returns {string} The text with every secret replaced by its label
+   */
+  redact(text) {
+    const withoutHeaders = text.replace(SESSION_HEADERS, '$1: [REDACTED session cookie]');
+    return this._pattern
+      ? withoutHeaders.replace(this._pattern, form => this._labels.get(form))
+      : withoutHeaders;
+  }
+}
+
+// Shared by the logger and the top-level fatal handler, which prints after the logger has closed.
+const redactor = new Redactor();
 
 class Logger {
   constructor(options = {}) {
@@ -75,10 +164,12 @@ class Logger {
     }
   }
 
-  _log(level, message, stream = 'stdout') {
+  _log(level, rawMessage, stream = 'stdout') {
     if (level < this.level) {
       return;
     }
+
+    const message = redactor.redact(rawMessage);
 
     const levelStr = Object.keys(LogLevel).find(key => LogLevel[key] === level);
     const paddedLevel = levelStr.padEnd(this.levelWidth);
@@ -251,7 +342,7 @@ async function stopTracing(context, tracesDir, identifier) {
     await context.tracing.stop({ path: traceFile });
   } catch (error) {
     // Don't throw - this is called during cleanup and shouldn't break the flow
-    console.error('Warning: Failed to stop trace:', error.message);
+    console.error('Warning: Failed to stop trace:', redactor.redact(error.message));
   }
 }
 
@@ -902,6 +993,7 @@ class TailwindPlusDownloader {
    */
   async _openRequestContext(storageState) {
     const contextOptions = storageState ? { storageState } : {};
+    redactor.addCookies(storageState?.cookies ?? []);
 
     if (this.requestContext) {
       this.retiredRequestContexts.push(this.requestContext);
@@ -1061,7 +1153,7 @@ class TailwindPlusDownloader {
     }
 
     // Only save if credentials came from user input (never when silently re-authenticating)
-    if (offerSave && credentials.source === 'prompt') {
+    if (offerSave && credentials.source === CREDENTIAL_SOURCES.prompt) {
       await this._trySaveCredentials(credentials);
     }
   }
@@ -1267,8 +1359,10 @@ class TailwindPlusDownloader {
         this.logger.debug(`Failed credentials load: no email and password in ${path}`);
         return null;
       }
+      const loaded = { email: credentials.email, password: credentials.password, source: CREDENTIAL_SOURCES.file };
+      redactor.addCredentials(loaded);
       this.logger.debug(`Credentials loaded from: ${path}`);
-      return { email: credentials.email, password: credentials.password, source: 'file' };
+      return loaded;
     } catch (error) {
       this.logger.debug(`Failed credentials load: ${jsonFileProblem(error)}`);
       return null;
@@ -1279,7 +1373,9 @@ class TailwindPlusDownloader {
     this.logger.info('\nTailwindPlus login required.');
     const email = await this._prompt({ prompt: 'Email: ' });
     const password = await this._prompt({ prompt: 'Password: ', silent: true, replace: '*' });
-    return { email: email.trim(), password: password.trim(), source: 'prompt' };
+    const entered = { email: email.trim(), password: password.trim(), source: CREDENTIAL_SOURCES.prompt };
+    redactor.addCredentials(entered);
+    return entered;
   }
 
   async _checkOutputExists() {
@@ -2332,6 +2428,7 @@ async function main() {
 // Exported for unit tests.  These are the pure parts: no network, browser or session, so they can
 // be called directly rather than through a download.
 export {
+  Redactor,
   decodeHtmlEntities,
   parseDataPageFromHtml,
   isEcommerceUrl,
@@ -2347,8 +2444,12 @@ const executedDirectly = process.argv[1] &&
   fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
 
 if (executedDirectly) {
-  main().catch(error => {
-    console.error('[FATAL]', error);
+  const exitFatally = (error) => {
+    console.error('[FATAL]', redactor.redact(inspect(error)));
     process.exit(1);
-  });
+  };
+
+  // Node prints an error that nothing handles as it is, so those are taken here as well.
+  process.on('uncaughtException', exitFatally);
+  main().catch(exitFatally);
 }
