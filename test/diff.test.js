@@ -11,9 +11,18 @@ import {
   formatName,
   validateOptions,
   parseArgs,
+  chooseFiles,
   getComparisons,
   getComponentPaths,
   getComponentPathsAtFormat,
+  pairComponents,
+  compareTrees,
+  countResults,
+  planDiffs,
+  DIFF_NAME,
+  changedDescriptions,
+  exitCodeFor,
+  summarize,
   collectModes,
   skipReason,
   SKIP_NO_MODES,
@@ -128,6 +137,17 @@ describe('validateOptions', () => {
     assert.equal(validateOptions({ tw: '4' }), true);
   });
 
+  test('rejects an option given more than once', () => {
+    assert.throws(() => validateOptions({ _: [], tw: ['3', '4'] }), /--tw was given more than once/);
+    assert.throws(() => validateOptions({ _: [], oldFile: ['a', 'b'] }), /--old-file was given more than once/);
+  });
+
+  test('rejects a version or framework alongside --names-only, which ignores them', () => {
+    assert.throws(() => validateOptions({ namesOnly: true, tw: '4', framework: 'html' }), /drop --tw, --framework/);
+    assert.equal(validateOptions({ namesOnly: true, from: 'html-v4-light', to: 'html-v4-dark' }), true);
+    assert.equal(validateOptions({ namesOnly: false, tw: '4' }), true);
+  });
+
   test('accepts no options at all', () => {
     assert.equal(validateOptions({}), true);
   });
@@ -172,10 +192,46 @@ describe('parseArgs', () => {
   });
 
   test('keeps only the camelCase spelling', () => {
-    const options = parseArgs(['--names-only', '--tw-from=3', '--tw-to=4']);
+    const options = parseArgs(['--old-file=a.json', '--tw-from=3', '--tw-to=4']);
 
-    assert.ok(!('names-only' in options));
+    assert.ok(!('old-file' in options));
     assert.ok(!('tw-from' in options));
+  });
+});
+
+describe('chooseFiles', () => {
+  const [july, october, december] = ['2026-07-11-085304', '2026-10-29-174026', '2026-12-27-123901']
+    .map(date => `tailwindplus-components-${date}.json`);
+  const here = ['tailwindplus-components-latest.json', december, july, 'notes.json', october, `${december}.bak`];
+
+  test('takes the two newest downloads, ignoring a link to the latest', () => {
+    assert.deepEqual(chooseFiles(here, {}), { oldFile: october, newFile: december });
+  });
+
+  test('compares a named download with the one before it, or the newest after it', () => {
+    assert.deepEqual(chooseFiles(here, { newFile: october }), { oldFile: july, newFile: october });
+    assert.deepEqual(chooseFiles(here, { newFile: `../elsewhere/${october}` }), { oldFile: july, newFile: `../elsewhere/${october}` });
+    assert.deepEqual(chooseFiles(here, { oldFile: july }), { oldFile: july, newFile: december });
+  });
+
+  test('compares a file whose name holds no date with the newest download', () => {
+    assert.deepEqual(chooseFiles([december], { oldFile: 'mine.json' }), { oldFile: 'mine.json', newFile: december });
+    assert.deepEqual(chooseFiles([december], { newFile: 'mine.json' }), { oldFile: december, newFile: 'mine.json' });
+  });
+
+  test('never chooses the named file for the other side', () => {
+    assert.throws(() => chooseFiles(here, { oldFile: december }), /No download newer than .*2026-12-27/);
+    assert.throws(() => chooseFiles(here, { newFile: july }), /No download older than .*2026-07-11/);
+  });
+
+  test('needs two downloads when neither is named', () => {
+    assert.throws(() => chooseFiles([december], {}), new RegExp(`Downloads found: ${december}`));
+    assert.throws(() => chooseFiles([], {}), /Downloads found: none/);
+  });
+
+  test('uses the files that are named', () => {
+    assert.deepEqual(chooseFiles([], { oldFile: 'a', newFile: 'b' }), { oldFile: 'a', newFile: 'b' });
+    assert.deepEqual(chooseFiles([], { file: 'a' }), { oldFile: 'a', newFile: 'a' });
   });
 });
 
@@ -263,6 +319,159 @@ describe('getComponentPathsAtFormat', () => {
 
     assert.equal(all.length, 2);
     assert.ok(atFormat.every(path => all.includes(path)));
+  });
+});
+
+describe('pairComponents', () => {
+  const tree = (...names) => ({ Marketing: { Sections: { Heroes: Object.fromEntries(names.map(name => [name, { name }])) } } });
+
+  test('pairs a component with itself, and leaves the missing side undefined', () => {
+    const pairs = pairComponents(tree('Kept', 'Removed'), tree('Added', 'Kept'));
+
+    assert.deepEqual(pairs.map(({ path, oldComponent, newComponent }) => [path.at(-1), oldComponent?.name, newComponent?.name]), [
+      ['Added', undefined, 'Added'],
+      ['Kept', 'Kept', 'Kept'],
+      ['Removed', 'Removed', undefined]
+    ]);
+  });
+
+  test('finds a component whose whole category is gone', () => {
+    const [pair] = pairComponents(tree('Removed'), {});
+    assert.deepEqual(pair.path, ['Marketing', 'Sections', 'Heroes', 'Removed']);
+    assert.equal(pair.newComponent, undefined);
+  });
+});
+
+describe('compareTrees', () => {
+  const html = (code, mode = 'light') => ({ name: 'html', version: 4, mode, code });
+  const tree = (named) => ({ Marketing: { Sections: { Heroes: Object.fromEntries(
+    Object.entries(named).map(([name, snippets]) => [name, { name, snippets }])) } } });
+  const compare = (before, after) => {
+    const results = compareTrees(tree(before), tree(after), getComparisons({ tw: '4', framework: 'html' }, {}, {}, ['light', 'dark']));
+    return { results, byName: Object.fromEntries(results.map(result => [result.path.at(-1), result])) };
+  };
+
+  test('gives each component one status, and counts them', () => {
+    const { results, byName } = compare(
+      { Same: [html('a')], Changed: [html('a')], Removed: [html('a')], Unreached: [html('a', 'system')] },
+      { Same: [html('a')], Changed: [html('b')], Added: [html('a')], Unreached: [html('b', 'system')] }
+    );
+
+    assert.deepEqual(Object.fromEntries(Object.entries(byName).map(([name, { status }]) => [name, status])),
+      { Same: 'same', Changed: 'changed', Added: 'added', Removed: 'removed', Unreached: 'skipped' });
+    assert.equal(byName.Unreached.reason, SKIP_NOT_PRESENT);
+    assert.deepEqual(countResults(results), { compared: 2, changed: 1, added: 1, removed: 1 });
+  });
+
+  test('names the format that changed, or that one side is missing', () => {
+    const { byName } = compare(
+      { One: [html('a'), html('a', 'dark')], Two: [html('a')] },
+      { One: [html('a'), html('b', 'dark')], Two: [html('a', 'dark')] }
+    );
+    const outcomes = ({ formats }) => formats.map(({ comparison, outcome }) => [comparison.to.mode, outcome]);
+
+    assert.deepEqual(outcomes(byName.One), [['light', 'same'], ['dark', 'different']]);
+    assert.deepEqual(outcomes(byName.Two), [['light', 'missing-new'], ['dark', 'missing-old']]);
+  });
+
+  test('an empty snippet is present, not missing', () => {
+    const { byName } = compare({ One: [html('')] }, { One: [html('a')] });
+    assert.deepEqual(byName.One.formats.map(({ outcome }) => outcome), ['different']);
+  });
+});
+
+describe('planDiffs', () => {
+  const result = (component, comparison, oldCode = 'a', newCode = 'b') =>
+    ({ path: ['P', 'C', 'S', component], formats: [{ comparison, outcome: 'different', oldCode, newCode }] });
+  const [first] = getComparisons({ tw: '4', framework: 'html' }, {}, {}, ['light']);
+
+  test('gives different names to components that differ only in case or punctuation', () => {
+    const names = planDiffs(['With image', 'With, image', 'With Image'].map(name => result(name, first))).map(({ name }) => name);
+    assert.deepEqual(names, ['P_C_S_With_image_v4_html_light', 'P_C_S_With_image_v4_html_light_2', 'P_C_S_With_Image_v4_html_light_3']);
+  });
+
+  test('tells a change of whitespace alone from any other', () => {
+    const plan = planDiffs([result('One', first, '<p>\n  a</p>', '<p> a</p>\n'), result('Two', first, '<p>a</p>', '<p>b</p>')]);
+    assert.deepEqual(plan.map(({ whitespaceOnly }) => whitespaceOnly), [true, false]);
+  });
+
+  test('every name it gives is one it recognises as its own, and no other is', () => {
+    const everyWay = [{ tw: '4' }, { twFrom: '3', twTo: '4' }, { from: 'html-v3', to: 'vue-v4-dark' }]
+      .flatMap(options => getComparisons(options, {}, {}, [null, 'light']));
+    for (const comparison of everyWay) {
+      for (const { name } of planDiffs([result('One', comparison), result('one', comparison)])) {
+        assert.match(`${name}.diff`, DIFF_NAME);
+      }
+    }
+    for (const other of ['my-change.diff', 'fix_v4.diff', 'P_C_S_One_v4_html_light.txt']) {
+      assert.doesNotMatch(other, DIFF_NAME);
+    }
+  });
+});
+
+describe('changedDescriptions', () => {
+  const descriptions = (heroes) => ({ products: { Marketing: { description: 'Same' } }, subcategories: heroes });
+
+  test('reports a changed field, and nothing when all are the same', () => {
+    const before = descriptions({ 'Marketing.Sections.Heroes': { description: 'Old', introduction: 'Same' } });
+    const after = descriptions({ 'Marketing.Sections.Heroes': { description: 'New', introduction: 'Same' } });
+
+    assert.deepEqual(changedDescriptions(before, before), []);
+    assert.deepEqual(changedDescriptions(before, after),
+      [{ name: 'Marketing.Sections.Heroes', field: 'description', before: 'Old', after: 'New' }]);
+  });
+
+  test('reports descriptions on only one side', () => {
+    const one = descriptions({ 'A.B.C': { description: 'Text' } });
+    assert.deepEqual(changedDescriptions(one, descriptions({})), [{ name: 'A.B.C', field: 'description', before: 'Text', after: undefined }]);
+    assert.deepEqual(changedDescriptions({}, { products: { P: { description: 'Text' } } }),
+      [{ name: 'P', field: 'description', before: undefined, after: 'Text' }]);
+  });
+});
+
+describe('exitCodeFor', () => {
+  const none = { compared: 0, changed: 0, added: 0, removed: 0, descriptions: null };
+
+  test('is 0 only when something was compared and nothing differs', () => {
+    assert.equal(exitCodeFor({ ...none, compared: 5 }), 0);
+    assert.equal(exitCodeFor({ ...none, compared: 5, descriptions: 0 }), 0);
+  });
+
+  test('is 1 for a difference of any kind', () => {
+    for (const kind of ['changed', 'added', 'removed', 'descriptions']) {
+      assert.equal(exitCodeFor({ ...none, compared: 5, [kind]: 1 }), 1, kind);
+    }
+    assert.equal(exitCodeFor({ ...none, removed: 1 }), 1);
+  });
+
+  test('is 2 when nothing was compared', () => {
+    assert.equal(exitCodeFor(none), 2);
+  });
+});
+
+describe('summarize', () => {
+  const none = { compared: 0, changed: 0, added: 0, removed: 0, diffs: 0, descriptions: null };
+
+  test('says so when nothing differs', () => {
+    assert.equal(summarize({ ...none, compared: 657 }),
+      '657 components compared: 0 changed, 0 added, 0 removed.\nTailwindPlus components are identical.');
+  });
+
+  test('counts what differs, and never calls it identical', () => {
+    assert.equal(summarize({ compared: 1, changed: 1, added: 2, removed: 3, diffs: 18, descriptions: null }),
+      '1 component compared: 1 changed, 2 added, 3 removed.\nGenerated 18 diff files in \'diffs/\' directory.');
+    assert.doesNotMatch(summarize({ ...none, compared: 5, removed: 1 }), /identical/);
+  });
+
+  test('a changed description is a difference', () => {
+    assert.equal(summarize({ ...none, compared: 5, descriptions: 1 }),
+      '5 components compared: 0 changed, 0 added, 0 removed.\nDescriptions: 1 changed.');
+    assert.match(summarize({ ...none, compared: 5, descriptions: 0 }), /Descriptions: 0 changed\.\nTailwindPlus components are identical/);
+  });
+
+  test('a run that reached no component compared nothing', () => {
+    assert.match(summarize(none), /Nothing was compared/);
+    assert.doesNotMatch(summarize({ ...none, removed: 1 }), /Nothing was compared/);
   });
 });
 

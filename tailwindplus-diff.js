@@ -11,6 +11,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
@@ -20,11 +21,33 @@ import { hideBin } from 'yargs/helpers';
 // Configuration
 const DIFF_DIR = 'diffs';
 
+// Names this tool gives its diffs: a component and a format, or a pair of them, as `fileLabel` has it.
+const DIFF_NAME = /_(?:v\d+(?:_-_v\d+)?_(?:html|react|vue)(?:_[a-z]+)?|(?:html|react|vue)-v\d+(?:-[a-z]+)?_to_(?:html|react|vue)-v\d+(?:-[a-z]+)?)(?:_\d+)?\.diff$/;
+
+// Extension of a snippet's file, which git shows in the header of its diff.
+const EXTENSIONS = { html: 'html', react: 'jsx', vue: 'vue' };
+
+// Colour of the header lines in git's output, `\x1b[1m`, which tells them from code.
+const GIT_HEADER_COLOR = 'bold';
+
 // The axes a component is downloaded across.  Every component carries a snippet for each
 // framework and version; only the mode varies, and eCommerce components have none.
 const FRAMEWORKS = ['html', 'react', 'vue'];
 const VERSIONS = [3, 4];
 const MODES = ['system', 'light', 'dark'];
+
+// Exit codes, as `diff` has them.  A run that compared nothing has no answer, so it counts as trouble.
+const EXIT_SAME = 0;
+const EXIT_DIFFERENT = 1;
+const EXIT_TROUBLE = 2;
+
+// A download under its default name.  The date in it is what makes the names sort by age.
+const DOWNLOAD_NAME = /^tailwindplus-components-\d{4}-\d{2}-\d{2}-\d{6}\.json$/;
+
+/**
+ * A problem with what the user asked for or supplied, reported without a stack trace
+ */
+class DiffError extends Error {}
 
 const toCamelCase = (key) => key.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
 const toOptionName = (key) => `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
@@ -69,6 +92,26 @@ function formatName({ framework, version, mode }) {
 }
 
 /**
+ * Refuse options that would otherwise be ignored
+ *
+ * @param {Object} options - Options keyed by their camelCase spelling
+ * @throws {Error} Naming the options that would have no effect
+ */
+function rejectIgnoredOptions(options) {
+  // yargs collects an option given more than once into an array, which would match no version or
+  // framework, or only the first.
+  const repeated = Object.keys(options).find(key => key !== '_' && Array.isArray(options[key]));
+  if (repeated) {
+    throw new Error(`${toOptionName(repeated)} was given more than once`);
+  }
+
+  const selecting = ['tw', 'twFrom', 'twTo', 'framework'].filter(key => options[key] !== undefined);
+  if (options.namesOnly && selecting.length > 0) {
+    throw new Error(`--names-only does not look at versions or frameworks: drop ${selecting.map(toOptionName).join(', ')}, or use --from and --to`);
+  }
+}
+
+/**
  * Check option combinations, apart from the parser so it can be exercised directly
  *
  * @param {Object} options - Options keyed by their camelCase spelling
@@ -77,6 +120,8 @@ function formatName({ framework, version, mode }) {
  */
 function validateOptions(options) {
   const given = (key) => options[key] !== undefined;
+
+  rejectIgnoredOptions(options);
 
   if (given('from') !== given('to')) {
     throw new Error('Both --from and --to must be specified together');
@@ -153,37 +198,42 @@ function parseArgs(args = hideBin(process.argv)) {
     })
     .option('tw', {
       type: 'string',
-      choices: ['3', '4'],
+      choices: VERSIONS.map(String),
       requiresArg: true,
       describe: 'Compare only this version <3|4> between old and new files (default: all)'
     })
     .option('tw-from', {
       type: 'string',
-      choices: ['3', '4'],
+      choices: VERSIONS.map(String),
       requiresArg: true,
       describe: 'Source version <3|4> (requires --tw-to)'
     })
     .option('tw-to', {
       type: 'string',
-      choices: ['3', '4'],
+      choices: VERSIONS.map(String),
       requiresArg: true,
       describe: 'Target version <3|4> (requires --tw-from)'
     })
     .option('framework', {
       type: 'string',
-      choices: ['html', 'react', 'vue'],
+      choices: FRAMEWORKS,
       requiresArg: true,
       describe: 'Only diff this framework <html|react|vue> (default: all)'
     })
     .option('verbose', {
       type: 'boolean',
-      describe: 'Show detailed output including "No changes" messages'
+      describe: 'Show progress, and components and formats without changes'
     })
     .option('names-only', {
       type: 'boolean',
-      describe: 'Only show component names that differ between files (no content comparison)'
+      describe: 'Only list the components added or removed, without comparing their code'
     })
     .check(validateOptions)
+    .fail((message, error, usage) => {
+      usage.showHelp();
+      console.error(`\n${message ?? error.message}`);
+      process.exit(EXIT_TROUBLE);
+    })
     .usage('Usage: $0 [options]')
     .example('$0 --tw=4', 'Compare v4 components between two most recent downloads')
     .example('$0 --tw-from=3 --tw-to=4', 'Compare v3 to v4 for upgrade planning')
@@ -222,66 +272,108 @@ function parseArgs(args = hideBin(process.argv)) {
 }
 
 /**
- * Auto-discover component files
+ * Choose the two files to compare: those named, or the most recent downloads for a side that is not
+ *
+ * @param {string[]} fileNames - Names of the files in the working directory
+ * @param {Object} options - Parsed command line options
+ * @returns {{oldFile: string, newFile: string}} Files to compare
+ * @throws {DiffError} When there is no download to compare with
  */
-function discoverFiles(options) {
-  if (options.file) {
+function chooseFiles(fileNames, { file, oldFile, newFile }) {
+  if (file) {
     // One download, two formats: both sides read the same file.
-    options.oldFile = options.file;
-    options.newFile = options.file;
-    return;
+    return { oldFile: file, newFile: file };
+  }
+  if (oldFile && newFile) {
+    return { oldFile, newFile };
   }
 
-  if (options.oldFile && options.newFile) {
-    return; // Both files specified
+  // Names holding a date sort by age.  Any other name, such as a link to the newest download, would
+  // sort after them all.
+  const downloads = fileNames.filter(name => DOWNLOAD_NAME.test(name)).sort();
+  const noneFor = (wanted) => new DiffError(
+    `No download ${wanted} found here.  Downloads found: ${downloads.join(', ') || 'none'}.  ` +
+    'Name both files with --old-file and --new-file.');
+
+  if (!oldFile && !newFile) {
+    if (downloads.length < 2) {
+      throw noneFor('to compare the newest one with');
+    }
+    return { oldFile: downloads.at(-2), newFile: downloads.at(-1) };
   }
 
-  // Find all tailwindplus component files
-  const files = fs.readdirSync('.')
-    .filter(file => file.startsWith('tailwindplus-components-') && file.endsWith('.json'))
-    .sort();
-
-  if (files.length < 2) {
-    console.error('Error: Need at least 2 component files for comparison');
-    console.error('Available files:', files);
-    process.exit(1);
+  // A named file that holds a date is compared with the nearest that is older, or the newest that
+  // is newer.  One that does not says nothing about its age, so any download will do.
+  const named = path.basename(oldFile ?? newFile);
+  const dated = DOWNLOAD_NAME.test(named);
+  if (oldFile) {
+    const newest = downloads.filter(name => !dated || name > named).at(-1);
+    if (!newest) {
+      throw noneFor(`newer than ${named}`);
+    }
+    return { oldFile, newFile: newest };
   }
 
-  if (!options.oldFile) {
-    options.oldFile = files[files.length - 2]; // Second most recent
+  const older = downloads.filter(name => !dated || name < named).at(-1);
+  if (!older) {
+    throw noneFor(`older than ${named}`);
   }
-  if (!options.newFile) {
-    options.newFile = files[files.length - 1]; // Most recent
-  }
-
-  console.log(`Auto-discovered files:`);
-  console.log(`  Old: ${options.oldFile}`);
-  console.log(`  New: ${options.newFile}`);
+  return { oldFile: older, newFile };
 }
 
 /**
- * Load and validate JSON files
+ * Read a download
+ *
+ * @param {string} filePath - File to read
+ * @returns {{data: Object, components: Object}} The whole file, and its component tree
+ * @throws {DiffError} When it cannot be read, or holds no components
+ */
+function readDownload(filePath) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch (error) {
+    if (error.code === 'EISDIR') {
+      throw new DiffError(`${filePath} is a directory: only a download in a single JSON file can be compared`);
+    }
+    throw new DiffError(`Could not read ${filePath}: ${error.message}`);
+  }
+
+  // Early downloads are the component tree alone.
+  const components = data?.tailwindplus ?? data;
+  if (getComponentPaths(components).length === 0) {
+    throw new DiffError(`${filePath} holds no TailwindPlus components`);
+  }
+
+  return { data, components };
+}
+
+/**
+ * Read both sides of a comparison
+ *
+ * @throws {DiffError} When a file cannot be read, or both are the same one
  */
 function loadFiles(options) {
-  const oldData = JSON.parse(fs.readFileSync(options.oldFile, 'utf8'));
+  const { data: oldData, components: oldComponents } = readDownload(options.oldFile);
 
-  // A --file comparison reads the same file on both sides.  The comparison never mutates the
-  // trees, so parse the file once and share it; a download file can run to many megabytes.
-  const newData = options.newFile === options.oldFile
-    ? oldData
-    : JSON.parse(fs.readFileSync(options.newFile, 'utf8'));
+  // Parsed once and shared, since a file can run to many megabytes and the comparison never
+  // changes the trees.
+  if (options.file) {
+    return { oldData, newData: oldData, oldComponents, newComponents: oldComponents };
+  }
 
-  // Extract component data (handle both old and new formats)
-  const oldComponents = oldData.tailwindplus || oldData;
-  const newComponents = newData.tailwindplus || newData;
+  if (!options.from && fs.realpathSync(options.oldFile) === fs.realpathSync(options.newFile)) {
+    throw new DiffError(`${options.oldFile} and ${options.newFile} are the same file`);
+  }
 
+  const { data: newData, components: newComponents } = readDownload(options.newFile);
   return { oldData, newData, oldComponents, newComponents };
 }
 
 /**
- * Get version info from files
+ * Print when each file was downloaded, which is what it records as its version
  */
-function getVersionInfo(oldData, newData) {
+function printVersions(oldData, newData) {
   const oldVersion = oldData.version || 'unknown';
   const newVersion = newData.version || 'unknown';
 
@@ -292,87 +384,164 @@ function getVersionInfo(oldData, newData) {
 }
 
 /**
- * Create diff directory
+ * Run a command and collect what it prints
+ *
+ * @returns {Promise<{code: number|null, output: string}>} Exit code, or null when the command could
+ *   not be started, and its standard output
  */
-function ensureDiffDir() {
-  if (!fs.existsSync(DIFF_DIR)) {
-    fs.mkdirSync(DIFF_DIR, { recursive: true });
-  }
-}
+function run(command, args, cwd) {
+  return new Promise(resolve => {
+    const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    const chunks = [];
+    child.stdout.on('data', chunk => chunks.push(chunk));
+    child.on('error', () => resolve({ code: null, output: '' }));
 
-/**
- * Write content to temporary file for diffing
- */
-function writeTempFile(content, suffix, framework, safeName) {
-  const extensions = {
-    html: 'html',
-    react: 'jsx',
-    vue: 'vue'
-  };
-  const extension = extensions[framework] || 'html';
-  const tempFile = path.join(DIFF_DIR, `${safeName}_${suffix}.${extension}`);
-  fs.writeFileSync(tempFile, content);
-  return tempFile;
-}
-
-/**
- * Generate diff using git or regular diff
- */
-function generateDiff(oldContent, newContent, outputFile, comparison, safeName) {
-  const oldFile = writeTempFile(oldContent, 'old', comparison.from.framework, safeName);
-  const newFile = writeTempFile(newContent, 'new', comparison.to.framework, safeName);
-
-  return new Promise((resolve) => {
-    // Try git diff first (better word-level diffs)
-    const gitProcess = spawn('git', ['diff', '--no-index', '--word-diff=color', oldFile, newFile], {
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-
-    let output = '';
-    gitProcess.stdout.on('data', (data) => {
-      output += data.toString();
-    });
-
-    const cleanup = () => {
-      fs.unlinkSync(oldFile);
-      fs.unlinkSync(newFile);
-    };
-
-    gitProcess.on('close', (code) => {
-      // Git diff returns 1 when files differ, which is expected
-      if (code <= 1 && output.trim()) {
-        fs.writeFileSync(outputFile, output);
-        console.log(`        Diff saved: ${outputFile}`);
-        cleanup();
-        resolve();
-        return;
-      }
-
-      // Fall back to regular diff
-      const diffProcess = spawn('diff', ['-u', oldFile, newFile], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-
-      let diffOutput = '';
-      diffProcess.stdout.on('data', (data) => {
-        diffOutput += data.toString();
-      });
-
-      diffProcess.on('close', (diffCode) => {
-        if (diffCode === 1 && diffOutput.trim()) {
-          fs.writeFileSync(outputFile, diffOutput);
-          console.log(`        Diff saved: ${outputFile}`);
-        } else if (diffCode === 0) {
-          console.log(`        No differences found`);
-        } else {
-          console.log(`        Error generating diff`);
-        }
-
-        cleanup();
-        resolve();
-      });
-    });
+    // Joined before decoding, since a character can be split across two chunks.
+    child.on('close', code => resolve({ code, output: Buffer.concat(chunks).toString('utf8') }));
   });
+}
+
+/**
+ * Name the diff file of every format that changed
+ *
+ * @param {Object[]} results - Results from `compareTrees`
+ * @returns {Object[]} Diffs to write, each with its `name`, the `format` result it is for, and
+ *   whether it is `whitespaceOnly`
+ */
+function planDiffs(results) {
+  // Compared in lower case, as file systems that ignore case do.
+  const taken = new Set();
+  const uniqueName = (base) => {
+    let name = base;
+    for (let suffix = 2; taken.has(name.toLowerCase()); suffix++) {
+      name = `${base}_${suffix}`;
+    }
+    taken.add(name.toLowerCase());
+    return name;
+  };
+  const withoutWhitespace = (code) => code.replace(/\s+/g, '');
+
+  return results.flatMap(({ path: componentPath, formats }) => formats
+    .filter(({ outcome }) => outcome === 'different')
+    .map(format => ({
+      name: uniqueName(`${componentPath.join('_')}_${format.comparison.fileLabel}`
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .replace(/__+/g, '_')),
+      format,
+      whitespaceOnly: withoutWhitespace(format.oldCode) === withoutWhitespace(format.newCode)
+    })));
+}
+
+/**
+ * Split the output of `git diff` over two directories into the part for each file
+ *
+ * @param {string} output - Output with the header lines in GIT_HEADER_COLOR
+ * @returns {Map<string, string>} Parts by file name
+ */
+function splitGitDiff(output) {
+  const parts = new Map();
+  for (const part of output.split(/^(?=\x1b\[1mdiff --git )/m)) {
+    const name = /^\x1b\[1mdiff --git old\/(\S+) /.exec(part)?.[1];
+    if (name) {
+      parts.set(name, part);
+    }
+  }
+  return parts;
+}
+
+/**
+ * Generate diffs in a directory holding the two sides
+ *
+ * Git compares all the files in one run, since starting it for each takes far longer than comparing.
+ * Without git, or for a file it leaves out, `diff` is used.
+ *
+ * @param {Object[]} diffs - Diffs from `planDiffs`
+ * @param {string} workDir - Empty directory to work in
+ * @returns {Promise<Map<Object, string>>} Text of each diff; one that could not be generated is absent
+ */
+async function generateDiffs(diffs, workDir) {
+  const texts = new Map();
+
+  // A word diff marks nothing when only whitespace changed, so those are compared by line.
+  for (const [group, colorArgs] of [['words', ['--word-diff=color']], ['lines', ['--color=always']]]) {
+    const inGroup = diffs.filter(({ whitespaceOnly }) => whitespaceOnly === (group === 'lines'));
+    if (inGroup.length === 0) {
+      continue;
+    }
+
+    const cwd = path.join(workDir, group);
+    const fileName = ({ name, format }) => `${name}.${EXTENSIONS[format.comparison.to.framework] ?? 'html'}`;
+    fs.mkdirSync(path.join(cwd, 'old'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, 'new'));
+    for (const diff of inGroup) {
+      fs.writeFileSync(path.join(cwd, 'old', fileName(diff)), diff.format.oldCode);
+      fs.writeFileSync(path.join(cwd, 'new', fileName(diff)), diff.format.newCode);
+    }
+
+    // The user's git configuration could otherwise replace the diff or change its headers.
+    const { code, output } = await run('git', [
+      '-c', `color.diff.meta=${GIT_HEADER_COLOR}`,
+      'diff', '--no-index', '--no-ext-diff', '--no-textconv', '--text', '--no-prefix', ...colorArgs, 'old', 'new'
+    ], cwd);
+
+    // It exits 1 when the files differ.
+    const parts = code === 0 || code === 1 ? splitGitDiff(output) : new Map();
+
+    for (const diff of inGroup) {
+      const file = fileName(diff);
+      let text = parts.get(file);
+      if (!text) {
+        const fallback = await run('diff', ['-u', path.join('old', file), path.join('new', file)], cwd);
+        text = fallback.code === 1 ? fallback.output : null;
+      }
+      if (text) {
+        texts.set(diff, text);
+      }
+    }
+  }
+
+  return texts;
+}
+
+/**
+ * Write a diff for every format that changed, replacing those of an earlier run
+ *
+ * @param {Object[]} results - Results from `compareTrees`
+ * @returns {Promise<Map<Object, string|null>>} Path of the diff written for each format that changed,
+ *   or null when it could not be generated
+ */
+async function writeDiffs(results) {
+  // Left in place, they would read as changes found by this run.  Only names this tool gives are
+  // removed, since the directory is in the user's own.
+  if (fs.existsSync(DIFF_DIR)) {
+    for (const name of fs.readdirSync(DIFF_DIR).filter(each => DIFF_NAME.test(each))) {
+      fs.unlinkSync(path.join(DIFF_DIR, name));
+    }
+  }
+
+  const diffs = planDiffs(results);
+  const paths = new Map();
+  if (diffs.length === 0) {
+    return paths;
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'twp-diff-'));
+  try {
+    const texts = await generateDiffs(diffs, workDir);
+    fs.mkdirSync(DIFF_DIR, { recursive: true });
+    for (const diff of diffs) {
+      const text = texts.get(diff);
+      const diffPath = text ? path.join(DIFF_DIR, `${diff.name}.diff`) : null;
+      if (diffPath) {
+        fs.writeFileSync(diffPath, text);
+      }
+      paths.set(diff.format, diffPath);
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+
+  return paths;
 }
 
 /**
@@ -397,7 +566,7 @@ function findSnippetCode(component, { framework, version, mode }) {
     s.version === version && s.name === framework && s.mode === mode
   );
 
-  return snippet ? snippet.code : null;
+  return snippet?.code ?? null;
 }
 
 /**
@@ -406,15 +575,25 @@ function findSnippetCode(component, { framework, version, mode }) {
  * for every leaf component.
  */
 function forEachComponent(components, callback) {
-  for (const [category, categoryData] of Object.entries(components)) {
-    for (const [subcategory, subcategoryData] of Object.entries(categoryData)) {
-      for (const [group, groupData] of Object.entries(subcategoryData)) {
-        for (const [component, componentData] of Object.entries(groupData)) {
+  // Anything else is not part of a component tree.
+  const entriesOf = (value) => (value && typeof value === 'object' ? Object.entries(value) : []);
+
+  for (const [category, categoryData] of entriesOf(components)) {
+    for (const [subcategory, subcategoryData] of entriesOf(categoryData)) {
+      for (const [group, groupData] of entriesOf(subcategoryData)) {
+        for (const [component, componentData] of entriesOf(groupData)) {
           callback(componentData, { category, subcategory, group, component });
         }
       }
     }
   }
+}
+
+/**
+ * Render a component's path for display
+ */
+function pathName(componentPath) {
+  return componentPath.join(' > ');
 }
 
 /**
@@ -434,7 +613,7 @@ function componentPathsWhere(components, include) {
 
   forEachComponent(components, (componentData, { category, subcategory, group, component }) => {
     if (include(componentData)) {
-      paths.push(`${category} > ${subcategory} > ${group} > ${component}`);
+      paths.push(pathName([category, subcategory, group, component]));
     }
   });
 
@@ -458,11 +637,13 @@ function getComponentPaths(components) {
  * @returns {string[]} Sorted component paths
  */
 function getComponentPathsAtFormat(components, format) {
-  return componentPathsWhere(components, (componentData) => findSnippetCode(componentData, format));
+  return componentPathsWhere(components, (componentData) => findSnippetCode(componentData, format) !== null);
 }
 
 /**
  * Compare component names between old and new files, or between the two requested formats
+ *
+ * @returns {number} Exit code
  */
 function compareComponentNames(oldComponents, newComponents, options) {
   // With a format pair the two sides are the components present at each format, which is the only
@@ -506,6 +687,9 @@ function compareComponentNames(oldComponents, newComponents, options) {
   } else {
     console.log(`Summary: ${onlyInOld.length} only in old, ${onlyInNew.length} only in new`);
   }
+
+  const inBoth = oldPaths.length - onlyInOld.length;
+  return exitCodeFor({ compared: inBoth, changed: 0, added: onlyInNew.length, removed: onlyInOld.length, descriptions: null });
 }
 
 /**
@@ -565,7 +749,6 @@ function getVersionPairs(options, oldComponents, newComponents) {
   collectVersions(newComponents);
 
   const versions = Array.from(allVersions).sort();
-  console.log(`Auto-detected versions: ${versions.map(v => `v${v}`).join(', ')}`);
 
   // Create comparisons for all detected versions
   return versions.map(version => ({
@@ -624,78 +807,6 @@ function getComparisons(options, oldComponents, newComponents, modes) {
   );
 }
 
-/**
- * Compare one format against another for a single component
- */
-async function compareSnippetCombination(oldComponent, newComponent, comparison, componentPath, options, state) {
-  const { from, to } = comparison;
-  const oldContent = findSnippetCode(oldComponent, from);
-  const newContent = findSnippetCode(newComponent, to);
-
-  // Skip if neither component has this combination
-  if (!oldContent && !newContent) {
-    return;
-  }
-
-  state.compared++;
-
-  if (!oldContent || !newContent) {
-    ensureHeaderPrinted(state);
-    if (!oldContent) {
-      console.log(`        Missing ${comparison.fromLabel} in ${options.oldFile}`);
-    } else {
-      console.log(`        Missing ${comparison.toLabel} in ${options.newFile}`);
-    }
-    state.hasDifferences = true;
-    return;
-  }
-
-  if (oldContent !== newContent) {
-    ensureHeaderPrinted(state);
-    const safeName = `${componentPath}_${comparison.fileLabel}`
-      .replace(/[^a-zA-Z0-9._-]/g, '_')
-      .replace(/__+/g, '_');
-    const diffFileName = `${safeName}.diff`;
-
-    const diffPath = path.join(DIFF_DIR, diffFileName);
-    await generateDiff(oldContent, newContent, diffPath, comparison, safeName);
-    state.diffs++;
-    state.hasDifferences = true;
-  } else if (options.verbose) {
-    ensureHeaderPrinted(state);
-    console.log(`        No changes in ${comparison.describe}`);
-  }
-}
-
-/**
- * Print the component header once, on the first difference found for it
- */
-function ensureHeaderPrinted(state) {
-  if (!state.headerPrinted) {
-    console.log(state.componentHeader);
-    state.headerPrinted = true;
-  }
-}
-
-/**
- * Compare a single component across every requested pair of formats
- */
-async function compareComponent(oldComponent, newComponent, comparisons, componentPath, options, componentHeader) {
-  const state = {
-    diffs: 0,
-    compared: 0,
-    hasDifferences: false,
-    headerPrinted: false,
-    componentHeader
-  };
-
-  for (const comparison of comparisons) {
-    await compareSnippetCombination(oldComponent, newComponent, comparison, componentPath, options, state);
-  }
-
-  return { diffs: state.diffs, compared: state.compared, hasDifferences: state.hasDifferences };
-}
-
 const SKIP_NO_MODES = 'no mode variants, so a format naming a mode cannot match (eCommerce components have none)';
 const SKIP_NOT_PRESENT = 'neither requested format present';
 
@@ -716,9 +827,226 @@ function skipReason(component, modeRequested) {
 }
 
 /**
+ * Pair up the components of two files by their path.  Components only in the old file come last.
+ *
+ * @param {Object} oldComponents - Components from the old file
+ * @param {Object} newComponents - Components from the new file
+ * @returns {Object[]} Pairs of `path` (category, subcategory, group and component names),
+ *   `oldComponent` and `newComponent`; the side a component is missing from is undefined
+ */
+function pairComponents(oldComponents, newComponents) {
+  const pairs = new Map();
+
+  const addSide = (components, side) => {
+    forEachComponent(components, (data, { category, subcategory, group, component }) => {
+      const componentPath = [category, subcategory, group, component];
+      const key = JSON.stringify(componentPath);
+      if (!pairs.has(key)) {
+        pairs.set(key, { path: componentPath, oldComponent: undefined, newComponent: undefined });
+      }
+      pairs.get(key)[side] = data;
+    });
+  };
+
+  addSide(newComponents, 'newComponent');
+  addSide(oldComponents, 'oldComponent');
+
+  return [...pairs.values()];
+}
+
+/**
+ * Compare one format against another for a single component
+ *
+ * @param {Object} oldComponent - Component from the old file
+ * @param {Object} newComponent - Component from the new file
+ * @param {Object} comparison - Formats to compare, from `getComparisons`
+ * @returns {Object|null} The `comparison`, its `outcome` (`same`, `different`, `missing-old` or
+ *   `missing-new`) and the `oldCode` and `newCode`; null when neither side has the format
+ */
+function compareFormat(oldComponent, newComponent, comparison) {
+  const oldCode = findSnippetCode(oldComponent, comparison.from);
+  const newCode = findSnippetCode(newComponent, comparison.to);
+
+  if (oldCode === null && newCode === null) {
+    return null;
+  }
+
+  let outcome = oldCode === newCode ? 'same' : 'different';
+  if (oldCode === null) {
+    outcome = 'missing-old';
+  } else if (newCode === null) {
+    outcome = 'missing-new';
+  }
+
+  return { comparison, outcome, oldCode, newCode };
+}
+
+/**
+ * Compare every component of two files, without printing or writing anything
+ *
+ * @param {Object} oldComponents - Components from the old file
+ * @param {Object} newComponents - Components from the new file
+ * @param {Object[]} comparisons - Formats to compare, from `getComparisons`
+ * @returns {Object[]} One result for each component: its `path`, its `status` (`same`, `changed`,
+ *   `added`, `removed` or `skipped`), the `formats` compared, and the `reason` when skipped
+ */
+function compareTrees(oldComponents, newComponents, comparisons) {
+  const modeRequested = comparisons.some(({ from, to }) => from.mode !== null || to.mode !== null);
+
+  return pairComponents(oldComponents, newComponents).map(({ path: componentPath, oldComponent, newComponent }) => {
+    const result = { path: componentPath, formats: [] };
+
+    if (!oldComponent || !newComponent) {
+      return { ...result, status: oldComponent ? 'removed' : 'added' };
+    }
+
+    const formats = comparisons
+      .map(comparison => compareFormat(oldComponent, newComponent, comparison))
+      .filter(Boolean);
+
+    if (formats.length === 0) {
+      return { ...result, status: 'skipped', reason: skipReason(newComponent, modeRequested) };
+    }
+
+    const same = formats.every(({ outcome }) => outcome === 'same');
+    return { ...result, formats, status: same ? 'same' : 'changed' };
+  });
+}
+
+/**
+ * Count the results of a comparison
+ *
+ * @param {Object[]} results - Results from `compareTrees`
+ * @returns {Object} Numbers of components `compared` (present in both files), `changed`, `added`
+ *   and `removed`
+ */
+function countResults(results) {
+  const count = (...statuses) => results.filter(({ status }) => statuses.includes(status)).length;
+  return { compared: count('same', 'changed'), changed: count('changed'), added: count('added'), removed: count('removed') };
+}
+
+/**
+ * List the product and subcategory descriptions that differ between two downloads
+ *
+ * @param {Object} oldDescriptions - `descriptions` of the old file
+ * @param {Object} newDescriptions - `descriptions` of the new file
+ * @returns {Object[]} Differences, each with the `name` and `field` of a description and its
+ *   `before` and `after` text; the side it is missing from is undefined
+ */
+function changedDescriptions(oldDescriptions, newDescriptions) {
+  const union = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])];
+  const changes = [];
+
+  for (const section of union(oldDescriptions, newDescriptions)) {
+    const oldSection = oldDescriptions[section] ?? {};
+    const newSection = newDescriptions[section] ?? {};
+
+    for (const name of union(oldSection, newSection)) {
+      const oldFields = oldSection[name] ?? {};
+      const newFields = newSection[name] ?? {};
+
+      for (const field of union(oldFields, newFields)) {
+        if (oldFields[field] !== newFields[field]) {
+          changes.push({ name, field, before: oldFields[field], after: newFields[field] });
+        }
+      }
+    }
+  }
+
+  return changes;
+}
+
+/**
+ * Compare the descriptions of two downloads, printing each difference.  They belong to no format, so
+ * a comparison of one format against another leaves them out.
+ *
+ * @returns {number|null} How many differ, or null when they were not compared
+ */
+function compareDescriptions(oldData, newData, options) {
+  if (options.from) {
+    return null;
+  }
+
+  if (!oldData.descriptions || !newData.descriptions) {
+    const missing = [[options.oldFile, oldData], [options.newFile, newData]].filter(([, data]) => !data.descriptions);
+    console.log(`\nDescriptions were not compared: none in ${missing.map(([file]) => file).join(' or ')}.`);
+    return null;
+  }
+
+  const changes = changedDescriptions(oldData.descriptions, newData.descriptions);
+  for (const { name, field, before, after } of changes) {
+    console.log(`${name.replaceAll('.', ' > ')} (${field})`);
+    if (before) {
+      console.log(`  - ${before}`);
+    }
+    if (after) {
+      console.log(`  + ${after}`);
+    }
+  }
+  return changes.length;
+}
+
+/**
+ * Exit code for the result of a comparison
+ *
+ * @param {Object} totals - Totals, as `summarize` takes them
+ * @returns {number} Whether the two sides are the same, differ, or could not be compared
+ */
+function exitCodeFor({ compared, changed, added, removed, descriptions }) {
+  if (compared + added + removed === 0) {
+    return EXIT_TROUBLE;
+  }
+  return changed + added + removed + (descriptions ?? 0) > 0 ? EXIT_DIFFERENT : EXIT_SAME;
+}
+
+/**
+ * Summarize a comparison
+ *
+ * @param {Object} totals - Numbers of components `compared` (present in both files), `changed`,
+ *   `added` and `removed`, of `diffs` written, and of `descriptions` changed; the last is null when
+ *   they were not compared
+ * @returns {string} Summary to print
+ */
+function summarize({ compared, changed, added, removed, diffs, descriptions }) {
+  const lines = compared + added + removed === 0
+    ? ['Nothing was compared: no component carries a requested format.']
+    : [`${compared} ${compared === 1 ? 'component' : 'components'} compared: ${changed} changed, ${added} added, ${removed} removed.`];
+
+  if (descriptions !== null) {
+    lines.push(`Descriptions: ${descriptions} changed.`);
+  }
+  if (diffs > 0) {
+    lines.push(`Generated ${diffs} diff files in '${DIFF_DIR}/' directory.`);
+  }
+  if (exitCodeFor({ compared, changed, added, removed, descriptions }) === EXIT_SAME) {
+    lines.push('TailwindPlus components are identical.');
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Print the category, subcategory and group being processed, where they differ from the last ones
+ *
+ * @param {string[]} groupPath - Category, subcategory and group names
+ * @param {string[]} lastGroupPath - The same, for the component before; empty for the first
+ * @returns {string[]} `groupPath`, to pass in for the next component
+ */
+function reportProgress(groupPath, lastGroupPath) {
+  const firstChange = groupPath.findIndex((name, depth) => name !== lastGroupPath[depth]);
+  if (firstChange !== -1) {
+    ['category', 'subcategory', 'group'].forEach((level, depth) => {
+      if (depth >= firstChange) {
+        console.log(`${'  '.repeat(depth)}Processing ${level}: ${groupPath[depth]}`);
+      }
+    });
+  }
+  return groupPath;
+}
+
+/**
  * Report the components no comparison could reach, grouped by why
  *
- * @param {Array<{path: string, reason: string}>} skipped - Components that matched nothing
+ * @param {Object[]} skipped - Results from `compareTrees` for components that matched nothing
  * @param {Object} options - Parsed command line options
  */
 function reportSkipped(skipped, options) {
@@ -727,7 +1055,7 @@ function reportSkipped(skipped, options) {
     if (!byReason.has(reason)) {
       byReason.set(reason, []);
     }
-    byReason.get(reason).push(componentPath);
+    byReason.get(reason).push(pathName(componentPath));
   }
 
   for (const [reason, paths] of byReason) {
@@ -743,77 +1071,42 @@ function reportSkipped(skipped, options) {
 }
 
 /**
- * Compare component versions
+ * Print what differs
+ *
+ * @param {Object[]} results - Results from `compareTrees`
+ * @param {Map<Object, string|null>} diffPaths - Diffs from `writeDiffs`
+ * @param {Object} options - Parsed command line options
  */
-async function compareComponents(oldComponents, newComponents, options) {
-  console.log('Processing components...\n');
+function reportResults(results, diffPaths, options) {
+  let lastGroupPath = [];
 
-  let totalDiffs = 0;
-  let totalCompared = 0;
-  let differencesFound = false;
-  const skipped = [];
+  for (const { path: componentPath, status, formats } of results) {
+    if (options.verbose) {
+      lastGroupPath = reportProgress(componentPath.slice(0, -1), lastGroupPath);
+    }
+    if (status === 'skipped' || (status === 'same' && !options.verbose)) {
+      continue;
+    }
 
-  // Collect all available modes from both old and new components
-  const oldModes = collectModes(oldComponents);
-  const newModes = collectModes(newComponents);
-  const allModes = [...new Set([...oldModes, ...newModes])].sort(compareModes);
+    console.log(pathName(componentPath));
 
-  const comparisons = getComparisons(options, oldComponents, newComponents, allModes);
-  const modeRequested = comparisons.some(({ from, to }) => from.mode !== null || to.mode !== null);
+    if (status === 'added' || status === 'removed') {
+      console.log(`  Component not found in ${status === 'added' ? 'old' : 'new'} file`);
+    }
 
-  console.log(`Available modes: ${allModes.map(m => m === null ? 'null' : m).join(', ')}\n`);
-
-  // Iterate through categories
-  for (const category of Object.keys(newComponents)) {
-    console.log(`Processing category: ${category}`);
-
-    for (const subcategory of Object.keys(newComponents[category])) {
-      console.log(`  Processing subcategory: ${subcategory}`);
-
-      for (const group of Object.keys(newComponents[category][subcategory])) {
-        console.log(`    Processing group: ${group}`);
-
-        for (const component of Object.keys(newComponents[category][subcategory][group])) {
-          const oldComponent = oldComponents[category]?.[subcategory]?.[group]?.[component];
-          const newComponent = newComponents[category][subcategory][group][component];
-          const componentHeader = `      ${category} > ${subcategory} > ${group} > "${component}"`;
-
-          if (!oldComponent) {
-            console.log(componentHeader);
-            console.log(`        Component not found in old file`);
-            differencesFound = true;
-            continue;
-          }
-
-          const componentPath = `${category}_${subcategory}_${group}_${component}`;
-          const result = await compareComponent(oldComponent, newComponent, comparisons, componentPath, options, componentHeader);
-
-          if (result.hasDifferences) {
-            differencesFound = true;
-          }
-
-          if (result.compared === 0) {
-            skipped.push({
-              path: `${category} > ${subcategory} > ${group} > ${component}`,
-              reason: skipReason(newComponent, modeRequested)
-            });
-          }
-
-          totalDiffs += result.diffs;
-          totalCompared += result.compared;
-        }
+    for (const format of formats) {
+      const { comparison, outcome } = format;
+      if (outcome === 'different') {
+        const diffPath = diffPaths.get(format);
+        console.log(diffPath ? `  Diff saved: ${diffPath}` : `  Changed in ${comparison.describe}, but no diff could be generated`);
+      } else if (outcome === 'missing-old') {
+        console.log(`  Missing ${comparison.fromLabel} in ${options.oldFile}`);
+      } else if (outcome === 'missing-new') {
+        console.log(`  Missing ${comparison.toLabel} in ${options.newFile}`);
+      } else if (options.verbose) {
+        console.log(`  No changes in ${comparison.describe}`);
       }
     }
-  }
-
-  reportSkipped(skipped, options);
-
-  if (totalCompared === 0) {
-    console.log(`\nNothing was compared: no component carries a requested format.`);
-  } else if (differencesFound) {
-    console.log(`\nComparison complete. Generated ${totalDiffs} diff files in '${DIFF_DIR}/' directory.`);
-  } else {
-    console.log(`\nTailwindPlus components are identical.`);
   }
 }
 
@@ -822,13 +1115,13 @@ async function compareComponents(oldComponents, newComponents, options) {
  */
 async function main() {
   const options = parseArgs();
-  discoverFiles(options);
+  Object.assign(options, chooseFiles(fs.readdirSync('.'), options));
 
   const { oldData, newData, oldComponents, newComponents } = loadFiles(options);
 
   if (options.namesOnly) {
     // Names-only mode: compare component names without content comparison
-    compareComponentNames(oldComponents, newComponents, options);
+    process.exitCode = compareComponentNames(oldComponents, newComponents, options);
     return;
   }
 
@@ -842,10 +1135,29 @@ async function main() {
   console.log(`  Old: ${options.oldFile} (${oldCount} components)`);
   console.log(`  New: ${options.newFile} (${newCount} components)${delta === 0 ? '' : ` — ${delta > 0 ? '+' : ''}${delta}`}`);
 
-  getVersionInfo(oldData, newData);
-  ensureDiffDir();
+  printVersions(oldData, newData);
 
-  await compareComponents(oldComponents, newComponents, options);
+  const modes = [...new Set([...collectModes(oldComponents), ...collectModes(newComponents)])].sort(compareModes);
+  const comparisons = getComparisons(options, oldComponents, newComponents, modes);
+  const versions = [...new Set(comparisons.flatMap(({ from, to }) => [from.version, to.version]))];
+  console.log(`Tailwind CSS versions: ${versions.map(version => `v${version}`).join(', ')}`);
+  console.log(`Available modes: ${modes.map(mode => mode ?? 'none').join(', ')}\n`);
+
+  const results = compareTrees(oldComponents, newComponents, comparisons);
+  const diffPaths = await writeDiffs(results);
+  reportResults(results, diffPaths, options);
+  reportSkipped(results.filter(({ status }) => status === 'skipped'), options);
+
+  const descriptions = compareDescriptions(oldData, newData, options);
+
+  const diffs = [...diffPaths.values()].filter(Boolean).length;
+  const totals = { ...countResults(results), diffs, descriptions };
+  console.log(`\n${summarize(totals)}`);
+  process.exitCode = exitCodeFor(totals);
+
+  if (diffs < diffPaths.size) {
+    throw new DiffError(`${diffPaths.size - diffs} diffs could not be generated: neither git nor diff could compare the files`);
+  }
 }
 
 // Exported for unit tests.  These are the pure parts: no file reading, no subprocess, so they can
@@ -855,9 +1167,18 @@ export {
   formatName,
   validateOptions,
   parseArgs,
+  chooseFiles,
   getComparisons,
   getComponentPaths,
   getComponentPathsAtFormat,
+  pairComponents,
+  compareTrees,
+  countResults,
+  planDiffs,
+  DIFF_NAME,
+  changedDescriptions,
+  exitCodeFor,
+  summarize,
   collectModes,
   skipReason,
   SKIP_NO_MODES,
@@ -870,8 +1191,19 @@ const executedDirectly = process.argv[1] &&
   fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
 
 if (executedDirectly) {
-  main().catch(error => {
-    console.error('[FATAL]', error);
-    process.exit(1);
-  });
+  // The reader of a pipe, such as `head`, may stop before the output ends.
+  process.stdout.on('error', () => process.exit(EXIT_TROUBLE));
+
+  const exitWithError = (error) => {
+    if (error instanceof DiffError) {
+      console.error(`Error: ${error.message}`);
+    } else {
+      console.error('[FATAL]', error);
+    }
+    process.exit(EXIT_TROUBLE);
+  };
+
+  // Node exits 1 for an error that nothing handles, which would read as a difference.
+  process.on('uncaughtException', exitWithError);
+  main().catch(exitWithError);
 }

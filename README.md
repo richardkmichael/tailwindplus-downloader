@@ -206,12 +206,28 @@ npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff
 # Compare specific files
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --old-file old.json --new-file new.json
 
-# Show only component names that differ
+# List only the components added or removed
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --names-only
 
 # Help
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --help
 ```
+
+It prints each component that changed, was added or was removed, and each product or subcategory
+description that changed, then a summary.  Changed code is written to `diffs/`, one file for each
+format, replacing the diffs of an earlier run.  `--verbose` also shows progress and what did not
+change.
+
+Only the code is compared.  A snippet's preview is left out, because small changes to the preview
+page itself change nearly every one.
+
+The exit code follows `diff`, so a script can tell whether anything changed:
+
+| Exit code | Meaning                                                                    |
+| --------- | -------------------------------------------------------------------------- |
+| 0         | Nothing differs                                                            |
+| 1         | A component or description differs, or a component was added or removed    |
+| 2         | No answer: a bad option, a file that cannot be read, or nothing to compare |
 
 ### Comparing formats
 
