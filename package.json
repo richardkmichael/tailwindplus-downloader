@@ -32,11 +32,12 @@
   },
   "scripts": {
     "postinstall": "npx playwright install --with-deps chromium",
-    "test": "npm run test:unit && npm run smoke-test",
+    "test": "npm run test:unit && npm run test:integration && npm run smoke-test",
     "lint": "eslint --config eslint.config.cjs \"**/*.js\"",
     "lint:fix": "eslint --config eslint.config.cjs \"**/*.js\" --fix",
     "create-skeleton": "bash scripts/create-skeleton.sh",
     "smoke-test": "bash test/smoke-test.sh",
-    "test:unit": "node --test test/*.test.js"
+    "test:unit": "node --test test/*.test.js",
+    "test:integration": "node --test test/integration/*.test.js"
   }
 }

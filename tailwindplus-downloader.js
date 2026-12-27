@@ -25,12 +25,24 @@ class DownloaderError extends Error {
 /**
  * Session-level authentication failure.  Unlike an ordinary job failure this is not
  * retryable: every subsequent request would fail the same way, so it aborts the run
- * instead of being re-queued.  Mid-run re-login is deliberately not attempted.
+ * instead of being re-queued.  It is thrown only once re-authenticating has failed.
  */
 class SessionError extends DownloaderError {
   constructor(message) {
     super(message);
     this.name = 'SessionError';
+  }
+}
+
+/**
+ * An interrupt received at a prompt, or before the download started.  Nothing has changed on the
+ * account before then, so the run stops where it is rather than winding down through the format
+ * passes.
+ */
+class InterruptedError extends DownloaderError {
+  constructor() {
+    super('Interrupted; no output written');
+    this.name = 'InterruptedError';
   }
 }
 
@@ -352,6 +364,121 @@ function subcategoryOfRequiredFormat(pageData, url, expectedFormat) {
   return subcategory;
 }
 
+// What a cookie's name and value may contain to be sent in a Cookie header.  A browser-written
+// session file can hold values a header cannot carry, such as characters beyond Latin-1, and
+// Playwright refuses the whole request when one is present.
+const COOKIE_NAME = /^[\x21-\x3a\x3c\x3e-\x7e]+$/;
+const COOKIE_VALUE = /^[\x20-\x3a\x3c-\x7e\x80-\xff]*$/;
+const SAME_SITE_VALUES = new Set(['Strict', 'Lax', 'None']);
+
+/**
+ * Reports whether a value read from a session file is a cookie record Playwright accepts and can
+ * send.  Playwright rejects the whole session when any one record is malformed.
+ *
+ * @param {*} cookie - Candidate record
+ * @returns {boolean} True when it can be restored
+ */
+function isCookieRecord(cookie) {
+  return typeof cookie?.name === 'string' && COOKIE_NAME.test(cookie.name) &&
+    typeof cookie.value === 'string' && COOKIE_VALUE.test(cookie.value) &&
+    typeof cookie.domain === 'string' && cookie.domain !== '' &&
+    typeof cookie.path === 'string' && cookie.path.startsWith('/') &&
+    Number.isFinite(cookie.expires) &&
+    typeof cookie.httpOnly === 'boolean' &&
+    typeof cookie.secure === 'boolean' &&
+    SAME_SITE_VALUES.has(cookie.sameSite);
+}
+
+/**
+ * Reduces a list of cookies to those Playwright accepts and can send, as a `storageState`.  Only the
+ * fields checked above are kept, since Playwright also rejects a session for a malformed optional one.
+ *
+ * @param {Array} cookies - Candidate records
+ * @returns {{cookies: Object[], origins: Array}} The usable cookies
+ */
+function usableSession(cookies) {
+  const usable = cookies.filter(isCookieRecord).map(
+    ({ name, value, domain, path, expires, httpOnly, secure, sameSite }) =>
+      ({ name, value, domain, path, expires, httpOnly, secure, sameSite })
+  );
+  return { cookies: usable, origins: [] };
+}
+
+/**
+ * Describes why a JSON file could not be read.  The parser's own message quotes the text around the
+ * fault, which can be part of a cookie or a password, so it is not repeated.
+ *
+ * @param {Error} error - Error from reading or parsing the file
+ * @returns {string} Reason that is safe to log
+ */
+function jsonFileProblem(error) {
+  return error instanceof SyntaxError ? 'not valid JSON' : error.message;
+}
+
+/**
+ * Reads a session file in Playwright's `storageState` format.
+ *
+ * A missing, unreadable or malformed file is not an error: it means there is no session to
+ * restore, and the run logs in instead.  The reason is returned so the caller can log it.
+ *
+ * @param {string} sessionPath - Session file path
+ * @returns {{state: Object|null, skipped: number, problem: string|null}} The usable cookies as a
+ *   `storageState` and the number left out, or why the file could not be used
+ */
+function readSessionFile(sessionPath) {
+  let state;
+  try {
+    state = JSON.parse(fs.readFileSync(sessionPath, 'utf8'));
+  } catch (error) {
+    const problem = error.code === 'ENOENT' ? 'no session file' : `unreadable session file: ${jsonFileProblem(error)}`;
+    return { state: null, skipped: 0, problem };
+  }
+
+  if (!Array.isArray(state?.cookies)) {
+    return { state: null, skipped: 0, problem: 'session file has no cookie list' };
+  }
+
+  const usable = usableSession(state.cookies);
+  return { state: usable, skipped: state.cookies.length - usable.cookies.length, problem: null };
+}
+
+/**
+ * Writes a session file in Playwright's `storageState` format, creating a missing directory.
+ *
+ * @param {string} sessionPath - Session file path
+ * @param {Object} storageState - Session to save
+ * @throws {DownloaderError} When the file cannot be written
+ */
+function writeSessionFile(sessionPath, storageState) {
+  try {
+    fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+    fs.writeFileSync(sessionPath, JSON.stringify(storageState, null, 2));
+  } catch (error) {
+    throw new DownloaderError(`Could not save the session to ${sessionPath}: ${error.message}`);
+  }
+}
+
+/**
+ * Sends a request through the given HTTP client.  A request that gets no response at all, such as
+ * one refused or timed out, is reported as a DownloaderError naming the URL; Playwright's own error
+ * carries a call log that is no use to the reader.
+ *
+ * @param {APIRequestContext} requestContext - HTTP client to send through
+ * @param {'get'|'put'} method - Request method
+ * @param {string} url - Request URL
+ * @param {Object} [options] - Request options, merged over the default timeout
+ * @returns {Promise<APIResponse>} The response, whatever its status
+ * @throws {DownloaderError} When no response arrives
+ */
+async function sendRequest(requestContext, method, url, options = {}) {
+  try {
+    return await requestContext[method](url, { timeout: CONFIG.timeout, ...options });
+  } catch (error) {
+    const reason = error.message.split('\n')[0];
+    throw new DownloaderError(`Request to ${url} failed: ${reason}`);
+  }
+}
+
 /**
  * Sends the format-setting PUT through the given HTTP client, authenticated with the XSRF token
  * from the client's own cookie jar, setting the account-wide format.
@@ -362,7 +489,8 @@ function subcategoryOfRequiredFormat(pageData, url, expectedFormat) {
  * @param {APIRequestContext} requestContext - HTTP client whose session the format is set for
  * @param {Object} data - Request body; `snippet_lang` names the format
  * @returns {Promise<APIResponse>} The response
- * @throws {DownloaderError} When the client has no XSRF-TOKEN cookie, or the request is rejected
+ * @throws {DownloaderError} When the client has no XSRF-TOKEN cookie, or the request gets no
+ *   response or is rejected
  */
 async function putSnippetLanguage(requestContext, data) {
   const state = await requestContext.storageState();
@@ -371,11 +499,10 @@ async function putSnippetLanguage(requestContext, data) {
     throw new DownloaderError('no XSRF-TOKEN cookie');
   }
 
-  const response = await requestContext.put(CONFIG.urls.language, {
+  const response = await sendRequest(requestContext, 'put', CONFIG.urls.language, {
     headers: { 'x-xsrf-token': decodeURIComponent(xsrfToken.value) },
     data,
-    maxRedirects: 0,
-    timeout: CONFIG.timeout
+    maxRedirects: 0
   });
 
   if (response.status() >= 400) {
@@ -386,7 +513,9 @@ async function putSnippetLanguage(requestContext, data) {
 }
 
 function createConfig() {
-  const base = 'https://tailwindcss.com';
+  // The override exists for the integration tests, which run the downloader against a local
+  // stand-in for the site.
+  const base = process.env.TAILWINDPLUS_BASE_URL || 'https://tailwindcss.com';
 
   // Generate timestamp for both output filenames and JSON content
   const version = new Date().toISOString().slice(0, 19).replace(/:/g, '').replace('T', '-');
@@ -529,6 +658,9 @@ class TailwindPlusDownloader {
     // Components actually downloaded.  Set when the output metadata is built.
     this.capturedComponentCount = null;
 
+    // Set when the output directory holds an earlier download that is to be overwritten.
+    this.replaceOutputDir = false;
+
     this.urls = [];
     this.urlCount = 0;
     this.jobQueue = [];
@@ -538,11 +670,20 @@ class TailwindPlusDownloader {
     // server-side, so it is restored when the format passes finish.
     this.initialFormat = null;
 
+    // The format the account is on, as far as the site has confirmed.  Unlike `currentFormat`, it
+    // does not change until the site accepts a format change.
+    this.accountFormat = null;
+
     // Mid-run re-authentication state.  `sessionGeneration` increments on each successful
     // re-login; `_reauthPromise` single-flights concurrent re-auth attempts so a burst of
     // simultaneous session expiries across workers triggers exactly one login.
     this.sessionGeneration = 0;
     this._reauthPromise = null;
+
+    // Why the session could not be restored, once that has happened.  Nothing logs in again after
+    // that: the credentials that failed would fail again, and every attempt counts against the
+    // site's login limit.
+    this.sessionLost = null;
 
     // Set when an interrupt is received.  Workers stop taking jobs and the format loop stops
     // advancing, so the run unwinds through its normal teardown instead of being killed.
@@ -564,13 +705,18 @@ class TailwindPlusDownloader {
     try {
       await this._checkOutputExists();
       await this._initializeSession();
+      this._stopIfInterrupted();
 
       const discovery = await this._discoverUrls();
       this.urls = discovery.urls;
       this.urlCount = discovery.urlCount;
       this.componentCount = discovery.componentCount;
+      this._stopIfInterrupted();
 
-      this.initialFormat = await this._detectFormat();
+      const initialFormat = await this._detectFormat();
+      this._stopIfInterrupted();
+      this.initialFormat = initialFormat;
+      this.accountFormat = initialFormat;
       const formats = this._generateFormats(this.initialFormat);
 
       this._showStartMessage();
@@ -604,10 +750,13 @@ class TailwindPlusDownloader {
       // Logged here rather than after teardown, which closes the logger.  An unexpected error is
       // recorded before rethrowing, so `--log` captures why the run died; the rethrow still
       // reaches the top-level handler, which reports it on the console and sets the exit code.
-      if (error instanceof DownloaderError) {
+      if (error instanceof InterruptedError) {
+        this.logger.warn(error.message);
+        exitCode = INTERRUPT_EXIT_CODE;
+      } else if (error instanceof DownloaderError) {
         this.logger.error(error.message);
         this.logger.error('Exiting');
-        exitCode = 1;
+        exitCode = this.interrupted ? INTERRUPT_EXIT_CODE : 1;
       } else {
         this.logger.error(`Unexpected error: ${error.stack || error.message}`);
         throw error;
@@ -620,6 +769,55 @@ class TailwindPlusDownloader {
     if (exitCode !== 0) {
       process.exit(exitCode);
     }
+  }
+
+  /**
+   * Stops the run when an interrupt arrived during one of the steps before the download.  Those
+   * steps do not check for one themselves, and each can take seconds.
+   *
+   * @throws {InterruptedError} When an interrupt has been received
+   */
+  _stopIfInterrupted() {
+    if (this.interrupted) {
+      throw new InterruptedError();
+    }
+  }
+
+  /**
+   * Prompts on the terminal.  A terminal prompt reads Ctrl-C itself, so no signal is raised for it;
+   * it is recorded here as the interrupt it is.
+   *
+   * @param {Object} options - Options for `read`
+   * @returns {Promise<string>} The answer
+   * @throws {InterruptedError} When interrupted, before or during the prompt
+   * @throws {DownloaderError} When the input ends without an answer
+   */
+  async _prompt(options) {
+    this._stopIfInterrupted();
+
+    // `read` never settles when the input ends, as Ctrl-D makes it, and with nothing left to wait for
+    // the process would exit 0.  Reading an answer pauses the input as well, but has settled by the
+    // time the check runs.
+    let onPause;
+    const inputEnded = new Promise((_resolve, reject) => {
+      onPause = () => setImmediate(() => reject(new DownloaderError('Input ended before the prompt was answered')));
+      process.stdin.once('pause', onPause);
+    });
+
+    let answer;
+    try {
+      answer = await Promise.race([read(options), inputEnded]);
+    } catch (error) {
+      if (error.message !== 'canceled') {
+        throw error;
+      }
+      this.interrupted = true;
+    } finally {
+      process.stdin.off('pause', onPause);
+    }
+
+    this._stopIfInterrupted();
+    return answer;
   }
 
   /**
@@ -673,30 +871,37 @@ class TailwindPlusDownloader {
       this.logger.debug(`Tracing enabled, traces will be saved to: ${this.tracesDir}`);
     }
 
-    await this._openRequestContext();
+    const { state, skipped, problem } = readSessionFile(this.session);
+    if (problem) {
+      this.logger.debug(`No session restored: ${problem}`);
+    } else {
+      this.logger.debug(`Loaded ${state.cookies.length} cookie(s) from saved session, skipped ${skipped} unusable`);
+    }
+
+    await this._openRequestContext(state);
 
     if (await this._validateSession()) {
       this.logger.debug('Using existing valid session');
       return;
     }
 
+    this._stopIfInterrupted();
     this.logger.debug('Authentication required');
     await this._login();
   }
 
   /**
-   * Opens the HTTP client, carrying the saved session's cookies when there is one.
+   * Opens the HTTP client, carrying the given session's cookies.
    *
    * Replacing the client is the only way to give it a new session, since its cookie jar cannot be
    * written to directly, so a fresh login opens another one.  The previous client is retired
    * rather than disposed: a worker may still be mid-request on it, and disposing would abort that.
+   *
+   * @param {Object|null} storageState - Session to open with, in Playwright's `storageState`
+   *   format, or null for none
    */
-  async _openRequestContext() {
-    const contextOptions = {};
-    if (fs.existsSync(this.session)) {
-      contextOptions.storageState = this.session;
-      this.logger.debug('Loading saved session');
-    }
+  async _openRequestContext(storageState) {
+    const contextOptions = storageState ? { storageState } : {};
 
     if (this.requestContext) {
       this.retiredRequestContexts.push(this.requestContext);
@@ -724,8 +929,9 @@ class TailwindPlusDownloader {
       handleSIGHUP: false
     });
 
-    const contextOptions = fs.existsSync(this.session) ? { storageState: this.session } : {};
-    this.context = await this.browser.newContext(contextOptions);
+    // A login always starts without the saved session.  When the site still accepts it, as it does
+    // after a page served without a user, the login page redirects away and there is no form.
+    this.context = await this.browser.newContext();
     this.context.setDefaultTimeout(CONFIG.timeout);
 
     if (this.options.debugTrace) {
@@ -763,16 +969,21 @@ class TailwindPlusDownloader {
    * session is `invalid`, and credentials will be prompted for again.
    *
    * @returns {Promise<boolean>} True if session is valid (user is logged in)
+   * @throws {DownloaderError} When the site does not respond, or answers with an error
    */
   async _validateSession() {
     this.logger.debug('Validating session');
 
-    const response = await this.requestContext.get(CONFIG.urls.plus, { timeout: CONFIG.timeout });
+    const response = await sendRequest(this.requestContext, 'get', CONFIG.urls.plus);
 
-    // An expired session redirects to the login page, which carries no authenticated user.
-    const pageData = response.url().includes('/login')
-      ? null
-      : parseDataPageFromHtml(await response.text());
+    // An expired session redirects to the login page, which carries no authenticated user.  Any
+    // other error says nothing about the session, and logging in would not get past it.
+    const loginRedirect = response.url().includes('/login');
+    if (!loginRedirect && !response.ok()) {
+      throw new DownloaderError(`Request to ${CONFIG.urls.plus} failed with HTTP ${response.status()}`);
+    }
+
+    const pageData = loginRedirect ? null : parseDataPageFromHtml(await response.text());
 
     const isAuthenticated = Boolean(pageData?.props?.auth?.user);
     this.logger.debug(`Session validation result: ${isAuthenticated ? 'valid' : 'invalid'}`);
@@ -799,10 +1010,11 @@ class TailwindPlusDownloader {
     // closed again as soon as the session has been captured.
     await this._launchBrowser();
 
+    let storageState;
     try {
       while (true) {
         // Reload the login page in the loop to clear any incorrect credentials errors
-        await this.mainPage.goto(CONFIG.urls.login);
+        await this._loadLoginPage();
 
         const result = await this._resilientLogin({
           page: this.mainPage,
@@ -821,7 +1033,7 @@ class TailwindPlusDownloader {
           if (!process.stdin.isTTY) {
             throw new DownloaderError('Login failed: bad credentials. Cannot prompt for new credentials in non-interactive mode.');
           }
-          const answer = (await read({ prompt: 'Try again with new credentials? [Y/n]: ' })).toLowerCase();
+          const answer = (await this._prompt({ prompt: 'Try again with new credentials? [Y/n]: ' })).toLowerCase();
           if (answer === 'n' || answer === 'no') {
             throw new DownloaderError('User aborted after failed login attempt.');
           }
@@ -830,21 +1042,65 @@ class TailwindPlusDownloader {
       }
 
       this.logger.debug('Login successful');
-
-      // Written to a file rather than kept in memory: it is the same path a later run reads, and
-      // it is what the HTTP client is reopened from below.
-      await this.context.storageState({ path: this.session });
-      this.logger.debug(`Session saved to ${this.session}`);
+      storageState = usableSession((await this.context.storageState()).cookies);
     } finally {
       await this._closeBrowser();
     }
 
-    // The cookies just written are not in the current client's jar, so open one that has them.
-    await this._openRequestContext();
+    // The new session's cookies are not in the current client's jar, so open one that has them.
+    await this._openRequestContext(storageState);
+    await this._verifyNewSession();
+
+    // Saved only once verified, so a session the site did not authenticate is not reused.  The run
+    // has the session in memory, so one that cannot be saved costs only a login next time.
+    try {
+      writeSessionFile(this.session, storageState);
+      this.logger.debug(`Session saved to ${this.session}`);
+    } catch (error) {
+      this.logger.warn(`${error.message}.  The next run will log in again.`);
+    }
 
     // Only save if credentials came from user input (never when silently re-authenticating)
     if (offerSave && credentials.source === 'prompt') {
       await this._trySaveCredentials(credentials);
+    }
+  }
+
+  /**
+   * Loads the login form.
+   *
+   * @throws {DownloaderError} When the page cannot be loaded or is answered with an error
+   */
+  async _loadLoginPage() {
+    let response;
+    try {
+      response = await this.mainPage.goto(CONFIG.urls.login);
+    } catch (error) {
+      throw new DownloaderError(`Login page could not be loaded: ${error.message.split('\n')[0]}`);
+    }
+
+    if (!response.ok()) {
+      throw new DownloaderError(`Login page returned HTTP ${response.status()}`);
+    }
+  }
+
+  /**
+   * Checks that the session a login created is authenticated.  A session that cannot be checked,
+   * because the site answers with an error, is kept: the login itself succeeded.
+   *
+   * @throws {DownloaderError} When the site reports the new session as logged out
+   */
+  async _verifyNewSession() {
+    let valid;
+    try {
+      valid = await this._validateSession();
+    } catch (error) {
+      this.logger.warn(`Could not verify the new session: ${error.message}`);
+      return;
+    }
+
+    if (!valid) {
+      throw new DownloaderError('Login was accepted, but the session it created is not authenticated');
     }
   }
 
@@ -876,6 +1132,7 @@ class TailwindPlusDownloader {
    *     This is a bug in the Tailwind page -- form elements should be `disabled` until stable to accept input.
    * - Invalid credentials will be retried after re-prompting, handling user-typo, password change, etc.
    * - Successful login with redirect
+   * - The form answered with anything but a redirect (fatal error)
    * Uses Promise.race() to handle whichever condition occurs first
    *
    * @param {Object} params - Login parameters
@@ -886,17 +1143,25 @@ class TailwindPlusDownloader {
    * @param {string} [params.formSelector='form'] - CSS selector for login form
    * @param {number} [params.timeout=15000] - Timeout in milliseconds for login attempt
    * @returns {Promise<string>} Login result: 'success', 'bad_credentials', etc.
-   * @throws {Error} When login process fails after timeout
+   * @throws {DownloaderError} When the form is missing or refused, or the login does not complete
+   *   within the timeout
    */
   async _resilientLogin({ page, email, password, successUrl, formSelector = 'form', timeout = 15000 }) {
     const startTime = Date.now();
+    const loginPath = new URL(CONFIG.urls.login).pathname;
     const emailInput = page.getByRole('textbox', { name: 'Email' });
     const passwordInput = page.getByRole('textbox', { name: 'Password' });
     const submitButton = page.getByRole('button', { name: 'Sign in to account' });
 
     while (Date.now() - startTime < timeout) {
-      await emailInput.fill(email);
-      await passwordInput.fill(password);
+      try {
+        await emailInput.fill(email);
+        await passwordInput.fill(password);
+      } catch {
+        // Playwright's error is dropped, not repeated: it quotes the text being filled in, which
+        // would put the password in the log.
+        throw new DownloaderError('Login form could not be filled in: its email or password field is missing or disabled');
+      }
 
       // --- Promise Declarations with Result Transformation ---
 
@@ -909,7 +1174,17 @@ class TailwindPlusDownloader {
         .waitFor({ state: 'visible', timeout: 5000 })
         .then(() => 'bad_credentials');
 
-      // Outcome 3: Native form validation fails, or form isn't present, or context is destroyed.
+      // Outcome 3: The site answers the form with something other than a redirect.  It redirects
+      // whether it accepts the credentials or not, so anything else is a refusal of the login itself.
+      const refusedPromise = page.waitForResponse(
+        response => response.request().method() === 'POST' && new URL(response.url()).pathname === loginPath,
+        { timeout: 5000 }
+      ).then(response => {
+        const redirected = response.status() >= 300 && response.status() < 400;
+        return redirected ? new Promise(() => {}) : { refusedWith: response.status() };
+      });
+
+      // Outcome 4: Native form validation fails, or form isn't present, or context is destroyed.
       const validationFailedPromise = page.evaluate((selector) => {
         return new Promise((resolve) => {
           const form = document.querySelector(selector);
@@ -930,20 +1205,34 @@ class TailwindPlusDownloader {
         throw error;
       });
 
-      // Click the button to trigger one of the outcomes.
-      await submitButton.click();
-
-      // Arrange the promises; one of the outcomes will occur, determining what is done next.
-      const winner = await Promise.race([
+      // Arrange the promises; one of the outcomes will occur, determining what is done next.  This
+      // comes before the click because they can time out while it waits for the button, and a
+      // rejection nothing handles ends the process.
+      const outcome = Promise.race([
         navigationPromise,
         validationFailedPromise,
-        badCredentialsPromise
-      ]).catch(error => {
-        if (error.name === 'TimeoutError') return 'timeout';
-        throw error;
-      });
+        badCredentialsPromise,
+        refusedPromise
+      ]).catch(error => (error.name === 'TimeoutError' ? 'timeout' : { error }));
+
+      // Click the button to trigger one of the outcomes.
+      try {
+        await submitButton.click();
+      } catch (error) {
+        throw new DownloaderError(`Login form could not be submitted: ${error.message.split('\n')[0]}`);
+      }
+
+      const winner = await outcome;
 
       // --- Handle the winner of the race ---
+
+      if (winner?.error) {
+        throw winner.error;
+      }
+
+      if (winner?.refusedWith) {
+        throw new DownloaderError(`Login form returned HTTP ${winner.refusedWith}`);
+      }
 
       if (winner === 'form_not_found') {
         throw new DownloaderError(`Login failed: Could not find the form element using the selector: "${formSelector}".`);
@@ -968,24 +1257,28 @@ class TailwindPlusDownloader {
       this.logger.warn(`Login attempt ended in ambiguous state ('${winner}'). Retrying...`);
       await page.waitForTimeout(250);
     }
-    throw new Error(`Login failed to complete within the ${timeout}ms timeout.`);
+    throw new DownloaderError(`Login did not complete within ${timeout}ms`);
   }
 
   _tryLoadCredentials(path) {
     try {
       const credentials = JSON.parse(fs.readFileSync(path, 'utf8'));
+      if (typeof credentials?.email !== 'string' || typeof credentials.password !== 'string') {
+        this.logger.debug(`Failed credentials load: no email and password in ${path}`);
+        return null;
+      }
       this.logger.debug(`Credentials loaded from: ${path}`);
       return { email: credentials.email, password: credentials.password, source: 'file' };
     } catch (error) {
-      this.logger.debug(`Failed credentials load: ${error.message}`);
+      this.logger.debug(`Failed credentials load: ${jsonFileProblem(error)}`);
       return null;
     }
   }
 
   async _promptCredentials() {
     this.logger.info('\nTailwindPlus login required.');
-    const email = await read({ prompt: 'Email: ' });
-    const password = await read({ prompt: 'Password: ', silent: true, replace: '*' });
+    const email = await this._prompt({ prompt: 'Email: ' });
+    const password = await this._prompt({ prompt: 'Password: ', silent: true, replace: '*' });
     return { email: email.trim(), password: password.trim(), source: 'prompt' };
   }
 
@@ -1012,28 +1305,30 @@ class TailwindPlusDownloader {
 
       process.stderr.write(`\nOutput ${kind} exists: ${output}\n`);
       process.stderr.write('Overwrite?  Will result in data loss.\n');
-      const answer = await read({ prompt: '> NO/yes  (type `yes`): ' });
+      const answer = await this._prompt({ prompt: '> NO/yes  (type `yes`): ' });
       if (answer.trim() !== 'yes') {
         throw new DownloaderError('Aborted.');
       }
       this.logger.warn(`Output ${kind} exists: ${output} — overwriting.`);
     }
 
-    // For directories: delete before recreating to eliminate stale orphan files.
-    // JSON writeFileSync already replaces atomically, no pre-deletion needed.
-    if (isDir) {
-      fs.rmSync(output, { recursive: true });
-    }
+    // A JSON file is replaced by writing it.  A directory is deleted first, so no file from the
+    // previous download is left in it, but only once there is a download to replace it with.
+    this.replaceOutputDir = isDir;
   }
 
   async _trySaveCredentials(credentials) {
     if (!process.stdin.isTTY) return;
 
-    const save = await read({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
+    const save = await this._prompt({ prompt: `\nSave credentials to file '${this.credentials}'? (WARNING: Security risk) [y/N]: ` });
     if (save.toLowerCase().startsWith('y')) {
       const { email, password } = credentials;
-      fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));
-      this.logger.info(`Credentials saved to ${this.credentials}`);
+      try {
+        fs.writeFileSync(this.credentials, JSON.stringify({ email, password }, null, 2));
+        this.logger.info(`Credentials saved to ${this.credentials}`);
+      } catch (error) {
+        this.logger.warn(`Could not save the credentials to ${this.credentials}: ${error.message}`);
+      }
     }
   }
 
@@ -1068,7 +1363,7 @@ class TailwindPlusDownloader {
     const debugUrlFilter = this._initializeDebugFilter();
 
     // The product list is server-rendered into the page, so it is read rather than waited for.
-    const response = await this.requestContext.get(url, { timeout: CONFIG.timeout });
+    const response = await sendRequest(this.requestContext, 'get', url);
     if (!response.ok()) {
       throw new DownloaderError(`Request to ${url} failed with HTTP ${response.status()}`);
     }
@@ -1139,6 +1434,9 @@ class TailwindPlusDownloader {
    * @throws {SessionError} When re-authentication fails (e.g. credentials no longer valid)
    */
   _reauthenticate(observedGeneration) {
+    if (this.sessionLost) {
+      return Promise.reject(new SessionError(this.sessionLost));
+    }
     if (this.sessionGeneration > observedGeneration) {
       return Promise.resolve();  // Another worker already refreshed the session; just retry.
     }
@@ -1148,7 +1446,7 @@ class TailwindPlusDownloader {
         try {
           await this._login({ offerSave: false });
         } catch (error) {
-          throw new SessionError(`Re-authentication failed: ${error.message}`);
+          throw this._loseSession(`Re-authentication failed: ${error.message}`);
         }
         this.sessionGeneration++;
         this.logger.info('Re-authentication succeeded; resuming download');
@@ -1157,6 +1455,18 @@ class TailwindPlusDownloader {
       });
     }
     return this._reauthPromise;
+  }
+
+  /**
+   * Records that the session cannot be restored, which stops the workers taking further pages and
+   * every later attempt to log in.
+   *
+   * @param {string} message - Why the session cannot be restored
+   * @returns {SessionError} The error to throw
+   */
+  _loseSession(message) {
+    this.sessionLost = message;
+    return new SessionError(message);
   }
 
   /**
@@ -1176,7 +1486,7 @@ class TailwindPlusDownloader {
   async _fetchPageData(url) {
     for (let sessionAttempt = 0; ; sessionAttempt++) {
       const observedGeneration = this.sessionGeneration;
-      const response = await this.requestContext.get(url, { timeout: CONFIG.timeout });
+      const response = await sendRequest(this.requestContext, 'get', url);
 
       // A non-2xx that is not a login redirect is a transient/server problem, not a session
       // problem: surface it as retryable so the normal job retry handles it.
@@ -1192,7 +1502,7 @@ class TailwindPlusDownloader {
 
       // The response is unauthenticated: the session died.  Re-authenticate and retry.
       if (sessionAttempt >= CONFIG.reauthAttempts) {
-        throw new SessionError(`Session still invalid for ${url} after ${sessionAttempt} re-auth attempt(s)`);
+        throw this._loseSession(`Session still invalid for ${url} after ${sessionAttempt} re-auth attempt(s)`);
       }
       this.logger.warn(`Session expired fetching ${url}; re-authenticating (attempt ${sessionAttempt + 1}/${CONFIG.reauthAttempts})`);
       await this._reauthenticate(observedGeneration);
@@ -1325,9 +1635,14 @@ class TailwindPlusDownloader {
 
         // Run workers
         const failedBeforePass = this.failedUrls.length;
-        const workerPromises = workers.map(worker => worker.start());
-        await Promise.all(workerPromises);
+        // Every worker is waited for, even after one fails: a failure ends the pass, and the format
+        // must not change while a worker is still reading a page.
+        const outcomes = await Promise.allSettled(workers.map(worker => worker.start()));
         await Promise.all(workers.map(worker => worker.stop()));
+        const failure = outcomes.find(outcome => outcome.status === 'rejected');
+        if (failure) {
+          throw failure.reason;
+        }
 
         // Recorded after the pass, and only when its eCommerce pages actually downloaded.  Marking
         // beforehand would retire the framework and version on a pass that failed, leaving the two
@@ -1377,7 +1692,7 @@ class TailwindPlusDownloader {
     this.logger.debug(`Setting format: ${targetFormat}`);
 
     try {
-      await putSnippetLanguage(this.requestContext, { snippet_lang: targetFormat.toString() });
+      await this._putFormat(targetFormat);
 
       // Verify it persisted server-side rather than trusting the response: a fresh GET must
       // render every component in the target format.
@@ -1392,7 +1707,43 @@ class TailwindPlusDownloader {
   }
 
   /**
+   * Sends the format change, re-authenticating when the session has ended.
+   *
+   * A request without a live session is redirected to the login page, whether or not it carries
+   * the XSRF header, and the redirect is not an error status.  Taken at face value it would read as
+   * success, and the check that follows would then fail on the unchanged format.
+   *
+   * @param {Format} targetFormat - Target format
+   * @throws {SessionError} When re-authentication cannot restore a valid session
+   * @throws {DownloaderError} When the request is rejected
+   */
+  async _putFormat(targetFormat) {
+    for (let sessionAttempt = 0; ; sessionAttempt++) {
+      const observedGeneration = this.sessionGeneration;
+      const response = await putSnippetLanguage(this.requestContext, { snippet_lang: targetFormat.toString() });
+
+      const location = response.headers()['location'];
+      const sessionEnded = response.status() >= 300 && response.status() < 400 && location &&
+        new URL(location, CONFIG.urls.language).pathname === new URL(CONFIG.urls.login).pathname;
+      if (!sessionEnded) {
+        this.accountFormat = targetFormat;
+        return;
+      }
+
+      if (sessionAttempt >= CONFIG.reauthAttempts) {
+        throw this._loseSession(`Session still invalid for the format change after ${sessionAttempt} re-auth attempt(s)`);
+      }
+      this.logger.warn(`Session expired setting format ${targetFormat}; re-authenticating (attempt ${sessionAttempt + 1}/${CONFIG.reauthAttempts})`);
+      await this._reauthenticate(observedGeneration);
+    }
+  }
+
+  /**
    * Restores the account-level format captured at the start of the run.
+   *
+   * This is attempted even when the session could not be restored, since the one in hand may still
+   * work: a single page served without a user, followed by a login that failed, also ends a run.
+   * Nothing logs in again for it.
    *
    * A failed restore is logged and swallowed.  It must not fail an otherwise successful run, nor
    * replace the error that ended a failed one.
@@ -1408,7 +1759,11 @@ class TailwindPlusDownloader {
     try {
       await this._setFormat(this.initialFormat);
     } catch (error) {
-      this.logger.warn(`Failed to restore initial format ${this.initialFormat}. ${error.message}`);
+      // The site can accept the change and the check that follows still fail.
+      const outcome = this.accountFormat.toString() === this.initialFormat.toString()
+        ? `Could not confirm that the account is back on its initial format ${this.initialFormat}`
+        : `Failed to restore initial format ${this.initialFormat}; the account is left on ${this.accountFormat}`;
+      this.logger.warn(`${outcome}. ${error.message}`);
     }
   }
 
@@ -1565,6 +1920,9 @@ class TailwindPlusDownloader {
     const metadata = this._buildMetadata();
 
     this.logger.debug(`Writing component directory: ${outputDir}`);
+    if (this.replaceOutputDir) {
+      fs.rmSync(outputDir, { recursive: true, force: true });
+    }
     fs.mkdirSync(outputDir, { recursive: true });
 
     this._writeComponentFiles(outputDir, this.componentData, []);
@@ -1697,7 +2055,7 @@ class Worker {
 
     // Job processing loop.  An interrupt stops the worker taking new jobs; the job already in
     // flight is allowed to finish rather than being abandoned mid-request.
-    while (!this.downloader.interrupted && this.downloader.jobQueue.length > 0) {
+    while (!this.downloader.interrupted && !this.downloader.sessionLost && this.downloader.jobQueue.length > 0) {
       const job = this.downloader.jobQueue.shift();
       if (!job) break;
 
@@ -1877,12 +2235,23 @@ function parseArgs() {
       describe: 'Overwrite existing output file or directory without prompting'
     })
     .check((argv) => {
+      // yargs collects an option given more than once into an array, which no option here accepts:
+      // a repeated --session would reach the file system as an array, and a repeated --workers
+      // passes the bounds checks below because an array compares as NaN.
+      const repeated = Object.keys(argv).find(key => key !== '_' && Array.isArray(argv[key]));
+      if (repeated) {
+        throw new Error(`--${repeated} was given more than once`);
+      }
+
       // Validate workers bounds
-      if (argv.workers <= 0) {
+      if (!(argv.workers > 0)) {
         throw new Error('workers must be a positive number');
       }
       if (argv.workers > 50) {
         throw new Error('workers should not exceed 50 to prevent resource exhaustion');
+      }
+      if (Number.isNaN(argv.retries)) {
+        throw new Error('retries must be a number');
       }
       if (argv.debugUrlFile && !fs.existsSync(argv.debugUrlFile)) {
         throw new Error(`URL file not found: ${argv.debugUrlFile}`);

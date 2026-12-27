@@ -691,6 +691,40 @@ test_options_reach_the_run() {
   [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
 }
 
+# yargs collects a repeated option into an array, which reaches the run as a value no option accepts.
+test_repeated_option_rejected() {
+  local dir="$RUN_DIR/20-repeated-option"
+  mkdir -p "$dir"
+  local fail_before=$FAIL
+
+  # shellcheck disable=SC2016 # $1/$2 expand inside the bash -c subshell, not here.
+  run_cmd 1 "notty" bash -c 'node "$1" --show-config --workers=3 --workers=5 > "$2" 2>&1' \
+    _ "$ROOT_DIR/tailwindplus-downloader.js" "$dir/output.txt"
+
+  check_log_contains "names the repeated option" "$dir/output.txt" '\-\-workers was given more than once'
+
+  [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
+}
+
+# A value that is not a number is parsed as NaN, which every comparison treats as out of range.
+test_non_numeric_option_rejected() {
+  local dir="$RUN_DIR/21-non-numeric-option"
+  mkdir -p "$dir"
+  local fail_before=$FAIL
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "notty" bash -c 'node "$1" --show-config --workers=abc > "$2" 2>&1' \
+    _ "$ROOT_DIR/tailwindplus-downloader.js" "$dir/workers.txt"
+  check_log_contains "explains --workers" "$dir/workers.txt" 'workers must be a positive number'
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "notty" bash -c 'node "$1" --show-config --retries=abc > "$2" 2>&1' \
+    _ "$ROOT_DIR/tailwindplus-downloader.js" "$dir/retries.txt"
+  check_log_contains "explains --retries" "$dir/retries.txt" 'retries must be a number'
+
+  [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
+}
+
 test_diff_file_needs_formats() {
   local dir="$RUN_DIR/19-diff-file-formats"
   mkdir -p "$dir"
@@ -730,6 +764,8 @@ TESTS=(
   "diff: formats within one file|test_diff_formats_within_one_file"
   "options reach the run|test_options_reach_the_run"
   "diff: --file needs a format pair|test_diff_file_needs_formats"
+  "repeated option rejected|test_repeated_option_rejected"
+  "non-numeric option rejected|test_non_numeric_option_rejected"
 )
 
 echo -e "${BOLD}=== TailwindPlus Downloader Smoke Tests ===${NC}"

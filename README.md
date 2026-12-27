@@ -400,6 +400,14 @@ sorting -- and need no network.
 npm run test:unit
 ```
 
+Integration tests run the whole downloader against a local stand-in for the site, covering logging
+in, sessions and failed requests.  They need no account.  The tests that log in are skipped where
+Playwright's Chromium is not installed.
+
+```bash
+npm run test:integration
+```
+
 The smoke tests cover option permutations (JSON and directory output, `--overwrite`, `--log`,
 default timestamped paths, interrupts) using real downloads.  Every test that downloads skips
 itself unless a session or credentials file is present, leaving argument handling, the abort paths
@@ -407,7 +415,7 @@ and the diff tool to run without an account.
 
 ```bash
 npm run smoke-test    # smoke tests only
-npm test              # unit tests, then smoke tests
+npm test              # unit tests, then integration tests, then smoke tests
 ```
 
 ### The `latest` tag

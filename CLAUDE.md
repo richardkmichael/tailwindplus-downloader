@@ -28,8 +28,21 @@ tool's comparison logic.  No network, and they finish in under a second, so reac
 
 ```bash
 npm run test:unit    # unit tests only
-npm test             # unit tests, then the smoke suite
+npm test             # unit tests, then the integration tests, then the smoke suite
 ```
+
+## Integration Tests
+
+Run the whole downloader against a local stand-in for the site, `test/integration/fake-site.js`:
+logging in, sessions, re-authentication, interrupts and failed requests.  They need no account and
+no network beyond loopback, and take about a minute.
+
+```bash
+npm run test:integration
+```
+
+A test that logs in drives Chromium and is skipped where it is not installed, so check the skipped
+count.  `npx playwright install chromium` installs it.
 
 ## Smoke Tests
 
