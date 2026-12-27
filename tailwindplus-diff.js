@@ -77,6 +77,26 @@ function formatName({ framework, version, mode }) {
 }
 
 /**
+ * Refuse options that would otherwise be ignored
+ *
+ * @param {Object} options - Options keyed by their camelCase spelling
+ * @throws {Error} Naming the options that would have no effect
+ */
+function rejectIgnoredOptions(options) {
+  // yargs collects an option given more than once into an array, which would match no version or
+  // framework, or only the first.
+  const repeated = Object.keys(options).find(key => key !== '_' && Array.isArray(options[key]));
+  if (repeated) {
+    throw new Error(`${toOptionName(repeated)} was given more than once`);
+  }
+
+  const selecting = ['tw', 'twFrom', 'twTo', 'framework'].filter(key => options[key] !== undefined);
+  if (options.namesOnly && selecting.length > 0) {
+    throw new Error(`--names-only does not look at versions or frameworks: drop ${selecting.map(toOptionName).join(', ')}, or use --from and --to`);
+  }
+}
+
+/**
  * Check option combinations, apart from the parser so it can be exercised directly
  *
  * @param {Object} options - Options keyed by their camelCase spelling
@@ -85,6 +105,8 @@ function formatName({ framework, version, mode }) {
  */
 function validateOptions(options) {
   const given = (key) => options[key] !== undefined;
+
+  rejectIgnoredOptions(options);
 
   if (given('from') !== given('to')) {
     throw new Error('Both --from and --to must be specified together');
@@ -161,25 +183,25 @@ function parseArgs(args = hideBin(process.argv)) {
     })
     .option('tw', {
       type: 'string',
-      choices: ['3', '4'],
+      choices: VERSIONS.map(String),
       requiresArg: true,
       describe: 'Compare only this version <3|4> between old and new files (default: all)'
     })
     .option('tw-from', {
       type: 'string',
-      choices: ['3', '4'],
+      choices: VERSIONS.map(String),
       requiresArg: true,
       describe: 'Source version <3|4> (requires --tw-to)'
     })
     .option('tw-to', {
       type: 'string',
-      choices: ['3', '4'],
+      choices: VERSIONS.map(String),
       requiresArg: true,
       describe: 'Target version <3|4> (requires --tw-from)'
     })
     .option('framework', {
       type: 'string',
-      choices: ['html', 'react', 'vue'],
+      choices: FRAMEWORKS,
       requiresArg: true,
       describe: 'Only diff this framework <html|react|vue> (default: all)'
     })
@@ -189,7 +211,7 @@ function parseArgs(args = hideBin(process.argv)) {
     })
     .option('names-only', {
       type: 'boolean',
-      describe: 'Only show component names that differ between files (no content comparison)'
+      describe: 'Only list the components added or removed, without comparing their code'
     })
     .check(validateOptions)
     .usage('Usage: $0 [options]')

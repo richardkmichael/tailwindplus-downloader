@@ -206,7 +206,7 @@ npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff
 # Compare specific files
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --old-file old.json --new-file new.json
 
-# Show only component names that differ
+# List only the components added or removed
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --names-only
 
 # Help

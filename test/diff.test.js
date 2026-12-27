@@ -134,6 +134,17 @@ describe('validateOptions', () => {
     assert.equal(validateOptions({ tw: '4' }), true);
   });
 
+  test('rejects an option given more than once', () => {
+    assert.throws(() => validateOptions({ _: [], tw: ['3', '4'] }), /--tw was given more than once/);
+    assert.throws(() => validateOptions({ _: [], oldFile: ['a', 'b'] }), /--old-file was given more than once/);
+  });
+
+  test('rejects a version or framework alongside --names-only, which ignores them', () => {
+    assert.throws(() => validateOptions({ namesOnly: true, tw: '4', framework: 'html' }), /drop --tw, --framework/);
+    assert.equal(validateOptions({ namesOnly: true, from: 'html-v4-light', to: 'html-v4-dark' }), true);
+    assert.equal(validateOptions({ namesOnly: false, tw: '4' }), true);
+  });
+
   test('accepts no options at all', () => {
     assert.equal(validateOptions({}), true);
   });
@@ -178,9 +189,9 @@ describe('parseArgs', () => {
   });
 
   test('keeps only the camelCase spelling', () => {
-    const options = parseArgs(['--names-only', '--tw-from=3', '--tw-to=4']);
+    const options = parseArgs(['--old-file=a.json', '--tw-from=3', '--tw-to=4']);
 
-    assert.ok(!('names-only' in options));
+    assert.ok(!('old-file' in options));
     assert.ok(!('tw-from' in options));
   });
 });
