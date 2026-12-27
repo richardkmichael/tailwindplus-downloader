@@ -11,6 +11,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
@@ -19,6 +20,15 @@ import { hideBin } from 'yargs/helpers';
 
 // Configuration
 const DIFF_DIR = 'diffs';
+
+// Names this tool gives its diffs: a component and a format, or a pair of them, as `fileLabel` has it.
+const DIFF_NAME = /_(?:v\d+(?:_-_v\d+)?_(?:html|react|vue)(?:_[a-z]+)?|(?:html|react|vue)-v\d+(?:-[a-z]+)?_to_(?:html|react|vue)-v\d+(?:-[a-z]+)?)(?:_\d+)?\.diff$/;
+
+// Extension of a snippet's file, which git shows in the header of its diff.
+const EXTENSIONS = { html: 'html', react: 'jsx', vue: 'vue' };
+
+// Colour of the header lines in git's output, `\x1b[1m`, which tells them from code.
+const GIT_HEADER_COLOR = 'bold';
 
 // The axes a component is downloaded across.  Every component carries a snippet for each
 // framework and version; only the mode varies, and eCommerce components have none.
@@ -364,87 +374,164 @@ function printVersions(oldData, newData) {
 }
 
 /**
- * Create diff directory
+ * Run a command and collect what it prints
+ *
+ * @returns {Promise<{code: number|null, output: string}>} Exit code, or null when the command could
+ *   not be started, and its standard output
  */
-function ensureDiffDir() {
-  if (!fs.existsSync(DIFF_DIR)) {
-    fs.mkdirSync(DIFF_DIR, { recursive: true });
-  }
-}
+function run(command, args, cwd) {
+  return new Promise(resolve => {
+    const child = spawn(command, args, { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    const chunks = [];
+    child.stdout.on('data', chunk => chunks.push(chunk));
+    child.on('error', () => resolve({ code: null, output: '' }));
 
-/**
- * Write content to temporary file for diffing
- */
-function writeTempFile(content, suffix, framework, safeName) {
-  const extensions = {
-    html: 'html',
-    react: 'jsx',
-    vue: 'vue'
-  };
-  const extension = extensions[framework] || 'html';
-  const tempFile = path.join(DIFF_DIR, `${safeName}_${suffix}.${extension}`);
-  fs.writeFileSync(tempFile, content);
-  return tempFile;
-}
-
-/**
- * Generate diff using git or regular diff
- */
-function generateDiff(oldContent, newContent, outputFile, comparison, safeName) {
-  const oldFile = writeTempFile(oldContent, 'old', comparison.from.framework, safeName);
-  const newFile = writeTempFile(newContent, 'new', comparison.to.framework, safeName);
-
-  return new Promise((resolve) => {
-    // Try git diff first (better word-level diffs)
-    const gitProcess = spawn('git', ['diff', '--no-index', '--word-diff=color', oldFile, newFile], {
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-
-    let output = '';
-    gitProcess.stdout.on('data', (data) => {
-      output += data.toString();
-    });
-
-    const cleanup = () => {
-      fs.unlinkSync(oldFile);
-      fs.unlinkSync(newFile);
-    };
-
-    gitProcess.on('close', (code) => {
-      // Git diff returns 1 when files differ, which is expected
-      if (code <= 1 && output.trim()) {
-        fs.writeFileSync(outputFile, output);
-        console.log(`  Diff saved: ${outputFile}`);
-        cleanup();
-        resolve();
-        return;
-      }
-
-      // Fall back to regular diff
-      const diffProcess = spawn('diff', ['-u', oldFile, newFile], {
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
-
-      let diffOutput = '';
-      diffProcess.stdout.on('data', (data) => {
-        diffOutput += data.toString();
-      });
-
-      diffProcess.on('close', (diffCode) => {
-        if (diffCode === 1 && diffOutput.trim()) {
-          fs.writeFileSync(outputFile, diffOutput);
-          console.log(`  Diff saved: ${outputFile}`);
-        } else if (diffCode === 0) {
-          console.log(`  No differences found`);
-        } else {
-          console.log(`  Error generating diff`);
-        }
-
-        cleanup();
-        resolve();
-      });
-    });
+    // Joined before decoding, since a character can be split across two chunks.
+    child.on('close', code => resolve({ code, output: Buffer.concat(chunks).toString('utf8') }));
   });
+}
+
+/**
+ * Name the diff file of every format that changed
+ *
+ * @param {Object[]} results - Results from `compareTrees`
+ * @returns {Object[]} Diffs to write, each with its `name`, the `format` result it is for, and
+ *   whether it is `whitespaceOnly`
+ */
+function planDiffs(results) {
+  // Compared in lower case, as file systems that ignore case do.
+  const taken = new Set();
+  const uniqueName = (base) => {
+    let name = base;
+    for (let suffix = 2; taken.has(name.toLowerCase()); suffix++) {
+      name = `${base}_${suffix}`;
+    }
+    taken.add(name.toLowerCase());
+    return name;
+  };
+  const withoutWhitespace = (code) => code.replace(/\s+/g, '');
+
+  return results.flatMap(({ path: componentPath, formats }) => formats
+    .filter(({ outcome }) => outcome === 'different')
+    .map(format => ({
+      name: uniqueName(`${componentPath.join('_')}_${format.comparison.fileLabel}`
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .replace(/__+/g, '_')),
+      format,
+      whitespaceOnly: withoutWhitespace(format.oldCode) === withoutWhitespace(format.newCode)
+    })));
+}
+
+/**
+ * Split the output of `git diff` over two directories into the part for each file
+ *
+ * @param {string} output - Output with the header lines in GIT_HEADER_COLOR
+ * @returns {Map<string, string>} Parts by file name
+ */
+function splitGitDiff(output) {
+  const parts = new Map();
+  for (const part of output.split(/^(?=\x1b\[1mdiff --git )/m)) {
+    const name = /^\x1b\[1mdiff --git old\/(\S+) /.exec(part)?.[1];
+    if (name) {
+      parts.set(name, part);
+    }
+  }
+  return parts;
+}
+
+/**
+ * Generate diffs in a directory holding the two sides
+ *
+ * Git compares all the files in one run, since starting it for each takes far longer than comparing.
+ * Without git, or for a file it leaves out, `diff` is used.
+ *
+ * @param {Object[]} diffs - Diffs from `planDiffs`
+ * @param {string} workDir - Empty directory to work in
+ * @returns {Promise<Map<Object, string>>} Text of each diff; one that could not be generated is absent
+ */
+async function generateDiffs(diffs, workDir) {
+  const texts = new Map();
+
+  // A word diff marks nothing when only whitespace changed, so those are compared by line.
+  for (const [group, colorArgs] of [['words', ['--word-diff=color']], ['lines', ['--color=always']]]) {
+    const inGroup = diffs.filter(({ whitespaceOnly }) => whitespaceOnly === (group === 'lines'));
+    if (inGroup.length === 0) {
+      continue;
+    }
+
+    const cwd = path.join(workDir, group);
+    const fileName = ({ name, format }) => `${name}.${EXTENSIONS[format.comparison.to.framework] ?? 'html'}`;
+    fs.mkdirSync(path.join(cwd, 'old'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, 'new'));
+    for (const diff of inGroup) {
+      fs.writeFileSync(path.join(cwd, 'old', fileName(diff)), diff.format.oldCode);
+      fs.writeFileSync(path.join(cwd, 'new', fileName(diff)), diff.format.newCode);
+    }
+
+    // The user's git configuration could otherwise replace the diff or change its headers.
+    const { code, output } = await run('git', [
+      '-c', `color.diff.meta=${GIT_HEADER_COLOR}`,
+      'diff', '--no-index', '--no-ext-diff', '--no-textconv', '--text', '--no-prefix', ...colorArgs, 'old', 'new'
+    ], cwd);
+
+    // It exits 1 when the files differ.
+    const parts = code === 0 || code === 1 ? splitGitDiff(output) : new Map();
+
+    for (const diff of inGroup) {
+      const file = fileName(diff);
+      let text = parts.get(file);
+      if (!text) {
+        const fallback = await run('diff', ['-u', path.join('old', file), path.join('new', file)], cwd);
+        text = fallback.code === 1 ? fallback.output : null;
+      }
+      if (text) {
+        texts.set(diff, text);
+      }
+    }
+  }
+
+  return texts;
+}
+
+/**
+ * Write a diff for every format that changed, replacing those of an earlier run
+ *
+ * @param {Object[]} results - Results from `compareTrees`
+ * @returns {Promise<Map<Object, string|null>>} Path of the diff written for each format that changed,
+ *   or null when it could not be generated
+ */
+async function writeDiffs(results) {
+  // Left in place, they would read as changes found by this run.  Only names this tool gives are
+  // removed, since the directory is in the user's own.
+  if (fs.existsSync(DIFF_DIR)) {
+    for (const name of fs.readdirSync(DIFF_DIR).filter(each => DIFF_NAME.test(each))) {
+      fs.unlinkSync(path.join(DIFF_DIR, name));
+    }
+  }
+
+  const diffs = planDiffs(results);
+  const paths = new Map();
+  if (diffs.length === 0) {
+    return paths;
+  }
+
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'twp-diff-'));
+  try {
+    const texts = await generateDiffs(diffs, workDir);
+    fs.mkdirSync(DIFF_DIR, { recursive: true });
+    for (const diff of diffs) {
+      const text = texts.get(diff);
+      const diffPath = text ? path.join(DIFF_DIR, `${diff.name}.diff`) : null;
+      if (diffPath) {
+        fs.writeFileSync(diffPath, text);
+      }
+      paths.set(diff.format, diffPath);
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+
+  return paths;
 }
 
 /**
@@ -956,14 +1043,13 @@ function reportSkipped(skipped, options) {
 }
 
 /**
- * Print what differs, writing a diff for each format whose code changed
+ * Print what differs
  *
  * @param {Object[]} results - Results from `compareTrees`
+ * @param {Map<Object, string|null>} diffPaths - Diffs from `writeDiffs`
  * @param {Object} options - Parsed command line options
- * @returns {Promise<number>} Number of diffs written
  */
-async function reportResults(results, options) {
-  let diffs = 0;
+function reportResults(results, diffPaths, options) {
   let lastGroupPath = [];
 
   for (const { path: componentPath, status, formats } of results) {
@@ -980,13 +1066,11 @@ async function reportResults(results, options) {
       console.log(`  Component not found in ${status === 'added' ? 'old' : 'new'} file`);
     }
 
-    for (const { comparison, outcome, oldCode, newCode } of formats) {
+    for (const format of formats) {
+      const { comparison, outcome } = format;
       if (outcome === 'different') {
-        const safeName = `${componentPath.join('_')}_${comparison.fileLabel}`
-          .replace(/[^a-zA-Z0-9._-]/g, '_')
-          .replace(/__+/g, '_');
-        await generateDiff(oldCode, newCode, path.join(DIFF_DIR, `${safeName}.diff`), comparison, safeName);
-        diffs++;
+        const diffPath = diffPaths.get(format);
+        console.log(diffPath ? `  Diff saved: ${diffPath}` : `  Changed in ${comparison.describe}, but no diff could be generated`);
       } else if (outcome === 'missing-old') {
         console.log(`  Missing ${comparison.fromLabel} in ${options.oldFile}`);
       } else if (outcome === 'missing-new') {
@@ -996,8 +1080,6 @@ async function reportResults(results, options) {
       }
     }
   }
-
-  return diffs;
 }
 
 /**
@@ -1026,7 +1108,6 @@ async function main() {
   console.log(`  New: ${options.newFile} (${newCount} components)${delta === 0 ? '' : ` — ${delta > 0 ? '+' : ''}${delta}`}`);
 
   printVersions(oldData, newData);
-  ensureDiffDir();
 
   const modes = [...new Set([...collectModes(oldComponents), ...collectModes(newComponents)])].sort(compareModes);
   const comparisons = getComparisons(options, oldComponents, newComponents, modes);
@@ -1035,12 +1116,18 @@ async function main() {
   console.log(`Available modes: ${modes.map(mode => mode ?? 'none').join(', ')}\n`);
 
   const results = compareTrees(oldComponents, newComponents, comparisons);
-  const diffs = await reportResults(results, options);
+  const diffPaths = await writeDiffs(results);
+  reportResults(results, diffPaths, options);
   reportSkipped(results.filter(({ status }) => status === 'skipped'), options);
 
   const descriptions = compareDescriptions(oldData, newData, options);
 
+  const diffs = [...diffPaths.values()].filter(Boolean).length;
   console.log(`\n${summarize({ ...countResults(results), diffs, descriptions })}`);
+
+  if (diffs < diffPaths.size) {
+    throw new DiffError(`${diffPaths.size - diffs} diffs could not be generated: neither git nor diff could compare the files`);
+  }
 }
 
 // Exported for unit tests.  These are the pure parts: no file reading, no subprocess, so they can
@@ -1057,6 +1144,8 @@ export {
   pairComponents,
   compareTrees,
   countResults,
+  planDiffs,
+  DIFF_NAME,
   changedDescriptions,
   summarize,
   collectModes,

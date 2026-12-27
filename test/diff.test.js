@@ -18,6 +18,8 @@ import {
   pairComponents,
   compareTrees,
   countResults,
+  planDiffs,
+  DIFF_NAME,
   changedDescriptions,
   summarize,
   collectModes,
@@ -374,6 +376,35 @@ describe('compareTrees', () => {
   test('an empty snippet is present, not missing', () => {
     const { byName } = compare({ One: [html('')] }, { One: [html('a')] });
     assert.deepEqual(byName.One.formats.map(({ outcome }) => outcome), ['different']);
+  });
+});
+
+describe('planDiffs', () => {
+  const result = (component, comparison, oldCode = 'a', newCode = 'b') =>
+    ({ path: ['P', 'C', 'S', component], formats: [{ comparison, outcome: 'different', oldCode, newCode }] });
+  const [first] = getComparisons({ tw: '4', framework: 'html' }, {}, {}, ['light']);
+
+  test('gives different names to components that differ only in case or punctuation', () => {
+    const names = planDiffs(['With image', 'With, image', 'With Image'].map(name => result(name, first))).map(({ name }) => name);
+    assert.deepEqual(names, ['P_C_S_With_image_v4_html_light', 'P_C_S_With_image_v4_html_light_2', 'P_C_S_With_Image_v4_html_light_3']);
+  });
+
+  test('tells a change of whitespace alone from any other', () => {
+    const plan = planDiffs([result('One', first, '<p>\n  a</p>', '<p> a</p>\n'), result('Two', first, '<p>a</p>', '<p>b</p>')]);
+    assert.deepEqual(plan.map(({ whitespaceOnly }) => whitespaceOnly), [true, false]);
+  });
+
+  test('every name it gives is one it recognises as its own, and no other is', () => {
+    const everyWay = [{ tw: '4' }, { twFrom: '3', twTo: '4' }, { from: 'html-v3', to: 'vue-v4-dark' }]
+      .flatMap(options => getComparisons(options, {}, {}, [null, 'light']));
+    for (const comparison of everyWay) {
+      for (const { name } of planDiffs([result('One', comparison), result('one', comparison)])) {
+        assert.match(`${name}.diff`, DIFF_NAME);
+      }
+    }
+    for (const other of ['my-change.diff', 'fix_v4.diff', 'P_C_S_One_v4_html_light.txt']) {
+      assert.doesNotMatch(other, DIFF_NAME);
+    }
   });
 });
 

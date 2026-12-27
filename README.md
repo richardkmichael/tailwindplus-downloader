@@ -215,7 +215,11 @@ npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff 
 
 It prints each component that changed, was added or was removed, and each product or subcategory
 description that changed, then a summary.  Changed code is written to `diffs/`, one file for each
-format.  `--verbose` also shows progress and what did not change.
+format, replacing the diffs of an earlier run.  `--verbose` also shows progress and what did not
+change.
+
+Only the code is compared.  A snippet's preview is left out, because small changes to the preview
+page itself change nearly every one.
 
 ### Comparing formats
 

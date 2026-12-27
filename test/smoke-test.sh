@@ -654,6 +654,57 @@ test_diff_chooses_files() {
   [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
 }
 
+test_diff_output_files() {
+  local dir="$RUN_DIR/24-diff-output"
+  mkdir -p "$dir/diffs"
+  local fail_before=$FAIL
+
+  local template='{"tailwindplus":{"P":{"C":{"S":{"One":{"name":"One","snippets":[{"name":"html","version":4,"mode":"light","code":"%s"}]}}}}}}\n'
+  # shellcheck disable=SC2059 # The template is a constant defined above.
+  printf "$template" '<p>before</p>' > "$dir/old.json"
+  # shellcheck disable=SC2059
+  printf "$template" '<p>after</p>' > "$dir/new.json"
+  # shellcheck disable=SC2059
+  printf "$template" '<p>before</p>\n' > "$dir/space.json"
+  local diff_file="$dir/diffs/P_C_S_One_v4_html_light.diff"
+  echo mine > "$dir/diffs/mine.diff"
+  echo stale > "$dir/diffs/P_C_S_Gone_v4_html_light.diff"
+
+  # A user's own diff command must not replace the diff.
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=/usr/bin/true node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
+  check_log_contains "diff holds the change" "$diff_file" 'after'
+  check_file_exists "a file that is not the tool's is kept" "$dir/diffs/mine.diff"
+  if [[ -e "$dir/diffs/P_C_S_Gone_v4_html_light.diff" ]]; then
+    fail "a diff from an earlier run is removed"
+  else
+    pass "a diff from an earlier run is removed"
+  fi
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=space.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "space.txt"
+  check_log_contains "a change of whitespace is visible" "$diff_file" 'No newline at end of file'
+
+  # Only node and diff on the PATH, then only node.
+  mkdir "$dir/bin"
+  ln -s "$(command -v node)" "$dir/bin/node"
+  ln -s "$(command -v diff)" "$dir/bin/diff"
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && PATH="$PWD/bin" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "no-git.txt"
+  check_log_contains "works without git" "$diff_file" '+<p>after</p>'
+
+  rm "$dir/bin/diff"
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "" bash -c 'cd "$1" && PATH="$PWD/bin" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "neither.txt"
+  check_log_contains "fails without git or diff" "$dir/neither.txt" 'could not be generated'
+
+  [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
+}
+
 test_diff_descriptions() {
   local dir="$RUN_DIR/22-diff-descriptions"
   mkdir -p "$dir"
@@ -813,6 +864,7 @@ TESTS=(
   "interrupt shuts down cleanly|test_interrupt_shuts_down"
   "diff: component counts reported|test_diff_component_counts"
   "diff: files chosen|test_diff_chooses_files"
+  "diff: output files|test_diff_output_files"
   "diff: descriptions compared|test_diff_descriptions"
   "diff: formats within one file|test_diff_formats_within_one_file"
   "options reach the run|test_options_reach_the_run"
