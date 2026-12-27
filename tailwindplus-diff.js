@@ -36,6 +36,11 @@ const FRAMEWORKS = ['html', 'react', 'vue'];
 const VERSIONS = [3, 4];
 const MODES = ['system', 'light', 'dark'];
 
+// Exit codes, as `diff` has them.  A run that compared nothing has no answer, so it counts as trouble.
+const EXIT_SAME = 0;
+const EXIT_DIFFERENT = 1;
+const EXIT_TROUBLE = 2;
+
 // A download under its default name.  The date in it is what makes the names sort by age.
 const DOWNLOAD_NAME = /^tailwindplus-components-\d{4}-\d{2}-\d{2}-\d{6}\.json$/;
 
@@ -224,6 +229,11 @@ function parseArgs(args = hideBin(process.argv)) {
       describe: 'Only list the components added or removed, without comparing their code'
     })
     .check(validateOptions)
+    .fail((message, error, usage) => {
+      usage.showHelp();
+      console.error(`\n${message ?? error.message}`);
+      process.exit(EXIT_TROUBLE);
+    })
     .usage('Usage: $0 [options]')
     .example('$0 --tw=4', 'Compare v4 components between two most recent downloads')
     .example('$0 --tw-from=3 --tw-to=4', 'Compare v3 to v4 for upgrade planning')
@@ -632,6 +642,8 @@ function getComponentPathsAtFormat(components, format) {
 
 /**
  * Compare component names between old and new files, or between the two requested formats
+ *
+ * @returns {number} Exit code
  */
 function compareComponentNames(oldComponents, newComponents, options) {
   // With a format pair the two sides are the components present at each format, which is the only
@@ -675,6 +687,9 @@ function compareComponentNames(oldComponents, newComponents, options) {
   } else {
     console.log(`Summary: ${onlyInOld.length} only in old, ${onlyInNew.length} only in new`);
   }
+
+  const inBoth = oldPaths.length - onlyInOld.length;
+  return exitCodeFor({ compared: inBoth, changed: 0, added: onlyInNew.length, removed: onlyInOld.length, descriptions: null });
 }
 
 /**
@@ -972,6 +987,19 @@ function compareDescriptions(oldData, newData, options) {
 }
 
 /**
+ * Exit code for the result of a comparison
+ *
+ * @param {Object} totals - Totals, as `summarize` takes them
+ * @returns {number} Whether the two sides are the same, differ, or could not be compared
+ */
+function exitCodeFor({ compared, changed, added, removed, descriptions }) {
+  if (compared + added + removed === 0) {
+    return EXIT_TROUBLE;
+  }
+  return changed + added + removed + (descriptions ?? 0) > 0 ? EXIT_DIFFERENT : EXIT_SAME;
+}
+
+/**
  * Summarize a comparison
  *
  * @param {Object} totals - Numbers of components `compared` (present in both files), `changed`,
@@ -990,7 +1018,7 @@ function summarize({ compared, changed, added, removed, diffs, descriptions }) {
   if (diffs > 0) {
     lines.push(`Generated ${diffs} diff files in '${DIFF_DIR}/' directory.`);
   }
-  if (compared > 0 && changed + added + removed + (descriptions ?? 0) === 0) {
+  if (exitCodeFor({ compared, changed, added, removed, descriptions }) === EXIT_SAME) {
     lines.push('TailwindPlus components are identical.');
   }
   return lines.join('\n');
@@ -1093,7 +1121,7 @@ async function main() {
 
   if (options.namesOnly) {
     // Names-only mode: compare component names without content comparison
-    compareComponentNames(oldComponents, newComponents, options);
+    process.exitCode = compareComponentNames(oldComponents, newComponents, options);
     return;
   }
 
@@ -1123,7 +1151,9 @@ async function main() {
   const descriptions = compareDescriptions(oldData, newData, options);
 
   const diffs = [...diffPaths.values()].filter(Boolean).length;
-  console.log(`\n${summarize({ ...countResults(results), diffs, descriptions })}`);
+  const totals = { ...countResults(results), diffs, descriptions };
+  console.log(`\n${summarize(totals)}`);
+  process.exitCode = exitCodeFor(totals);
 
   if (diffs < diffPaths.size) {
     throw new DiffError(`${diffPaths.size - diffs} diffs could not be generated: neither git nor diff could compare the files`);
@@ -1147,6 +1177,7 @@ export {
   planDiffs,
   DIFF_NAME,
   changedDescriptions,
+  exitCodeFor,
   summarize,
   collectModes,
   skipReason,
@@ -1161,14 +1192,18 @@ const executedDirectly = process.argv[1] &&
 
 if (executedDirectly) {
   // The reader of a pipe, such as `head`, may stop before the output ends.
-  process.stdout.on('error', error => process.exit(error.code === 'EPIPE' ? 0 : 1));
+  process.stdout.on('error', () => process.exit(EXIT_TROUBLE));
 
-  main().catch(error => {
+  const exitWithError = (error) => {
     if (error instanceof DiffError) {
       console.error(`Error: ${error.message}`);
     } else {
       console.error('[FATAL]', error);
     }
-    process.exit(1);
-  });
+    process.exit(EXIT_TROUBLE);
+  };
+
+  // Node exits 1 for an error that nothing handles, which would read as a difference.
+  process.on('uncaughtException', exitWithError);
+  main().catch(exitWithError);
 }

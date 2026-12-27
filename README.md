@@ -221,6 +221,14 @@ change.
 Only the code is compared.  A snippet's preview is left out, because small changes to the preview
 page itself change nearly every one.
 
+The exit code follows `diff`, so a script can tell whether anything changed:
+
+| Exit code | Meaning                                                                    |
+| --------- | -------------------------------------------------------------------------- |
+| 0         | Nothing differs                                                            |
+| 1         | A component or description differs, or a component was added or removed    |
+| 2         | No answer: a bad option, a file that cannot be read, or nothing to compare |
+
 ### Comparing formats
 
 `--from` and `--to` name a format outright, using the same `framework-vN-mode` names the downloader

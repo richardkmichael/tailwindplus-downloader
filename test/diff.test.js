@@ -21,6 +21,7 @@ import {
   planDiffs,
   DIFF_NAME,
   changedDescriptions,
+  exitCodeFor,
   summarize,
   collectModes,
   skipReason,
@@ -425,6 +426,26 @@ describe('changedDescriptions', () => {
     assert.deepEqual(changedDescriptions(one, descriptions({})), [{ name: 'A.B.C', field: 'description', before: 'Text', after: undefined }]);
     assert.deepEqual(changedDescriptions({}, { products: { P: { description: 'Text' } } }),
       [{ name: 'P', field: 'description', before: undefined, after: 'Text' }]);
+  });
+});
+
+describe('exitCodeFor', () => {
+  const none = { compared: 0, changed: 0, added: 0, removed: 0, descriptions: null };
+
+  test('is 0 only when something was compared and nothing differs', () => {
+    assert.equal(exitCodeFor({ ...none, compared: 5 }), 0);
+    assert.equal(exitCodeFor({ ...none, compared: 5, descriptions: 0 }), 0);
+  });
+
+  test('is 1 for a difference of any kind', () => {
+    for (const kind of ['changed', 'added', 'removed', 'descriptions']) {
+      assert.equal(exitCodeFor({ ...none, compared: 5, [kind]: 1 }), 1, kind);
+    }
+    assert.equal(exitCodeFor({ ...none, removed: 1 }), 1);
+  });
+
+  test('is 2 when nothing was compared', () => {
+    assert.equal(exitCodeFor(none), 2);
   });
 });
 

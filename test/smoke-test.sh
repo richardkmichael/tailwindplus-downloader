@@ -595,7 +595,7 @@ test_diff_component_counts() {
   # Run from the test directory: the tool writes a `diffs/` directory beside its working
   # directory, which should not land in the repo root.
   # shellcheck disable=SC2016 # $1..$4 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
 
   check_log_contains "old count reported" "$dir/output.txt" '(1 components)'
@@ -605,11 +605,16 @@ test_diff_component_counts() {
 
   # The same two files the other way round: the component is now missing from the new one.
   # shellcheck disable=SC2016 # $1..$4 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=new.json --new-file=old.json > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=new.json --new-file=old.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "removed.txt"
 
   check_log_contains "removed component reported" "$dir/removed.txt" 'not found in new file'
   check_log_contains "summary counts the removal" "$dir/removed.txt" '1 component compared: 0 changed, 0 added, 1 removed'
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=new.json --new-file=old.json --names-only > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "names.txt"
+  check_log_contains "names only: removal listed" "$dir/names.txt" '1 only in old, 0 only in new'
 
   if grep -q 'Processing' "$dir/removed.txt"; then
     fail "progress is not shown without --verbose"
@@ -636,18 +641,18 @@ test_diff_chooses_files() {
   ln -s tailwindplus-components-2026-02-02-000000.json "$dir/tailwindplus-components-latest.json"
 
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
   check_log_contains "a link to the newest download is not compared with it" "$dir/output.txt" '1 changed'
 
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=tailwindplus-components-2026-02-02-000000.json --new-file=tailwindplus-components-latest.json > "$3" 2>&1' \
+  run_cmd 2 "" bash -c 'cd "$1" && node "$2" --old-file=tailwindplus-components-2026-02-02-000000.json --new-file=tailwindplus-components-latest.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "same.txt"
   check_log_contains "the same file twice is refused" "$dir/same.txt" 'are the same file'
 
   echo '{"unrelated":[1,null,"text"]}' > "$dir/other.json"
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=other.json > "$3" 2>&1' \
+  run_cmd 2 "" bash -c 'cd "$1" && node "$2" --old-file=other.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "other.txt"
   check_log_contains "a file that is not a download is refused" "$dir/other.txt" 'other.json holds no TailwindPlus components'
 
@@ -672,7 +677,7 @@ test_diff_output_files() {
 
   # A user's own diff command must not replace the diff.
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=/usr/bin/true node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=/usr/bin/true node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
   check_log_contains "diff holds the change" "$diff_file" 'after'
   check_file_exists "a file that is not the tool's is kept" "$dir/diffs/mine.diff"
@@ -683,7 +688,7 @@ test_diff_output_files() {
   fi
 
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=space.json > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=space.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "space.txt"
   check_log_contains "a change of whitespace is visible" "$diff_file" 'No newline at end of file'
 
@@ -692,13 +697,13 @@ test_diff_output_files() {
   ln -s "$(command -v node)" "$dir/bin/node"
   ln -s "$(command -v diff)" "$dir/bin/diff"
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && PATH="$PWD/bin" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && PATH="$PWD/bin" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "no-git.txt"
   check_log_contains "works without git" "$diff_file" '+<p>after</p>'
 
   rm "$dir/bin/diff"
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 1 "" bash -c 'cd "$1" && PATH="$PWD/bin" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+  run_cmd 2 "" bash -c 'cd "$1" && PATH="$PWD/bin" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "neither.txt"
   check_log_contains "fails without git or diff" "$dir/neither.txt" 'could not be generated'
 
@@ -716,7 +721,7 @@ test_diff_descriptions() {
   printf '{"tailwindplus":%s}\n' "$component" > "$dir/none.json"
 
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
   check_log_contains "changed description shown" "$dir/output.txt" '+ After'
   check_log_contains "changed description counted" "$dir/output.txt" 'Descriptions: 1 changed'
@@ -744,7 +749,7 @@ test_diff_formats_within_one_file() {
   # Run from the test directory: the tool writes a `diffs/` directory beside its working
   # directory, which should not land in the repo root.
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --file=components.json --from=html-v4-light --to=html-v4-dark --verbose > "$3" 2>&1' \
+  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --file=components.json --from=html-v4-light --to=html-v4-dark --verbose > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
 
   check_file_exists "diff named by both formats" \
@@ -758,14 +763,14 @@ test_diff_formats_within_one_file() {
     "$modeless" > "$dir/ecommerce.json"
 
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --file=ecommerce.json --from=html-v4-light --to=html-v4-dark > "$3" 2>&1' \
+  run_cmd 2 "" bash -c 'cd "$1" && node "$2" --file=ecommerce.json --from=html-v4-light --to=html-v4-dark > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "ecommerce.txt"
 
   check_log_contains "empty comparison reported" "$dir/ecommerce.txt" 'Nothing was compared'
 
   # An unreadable format is refused before any file is opened.
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 1 "" bash -c 'cd "$1" && node "$2" --file=components.json --from=html-v5 --to=html-v4-dark > "$3" 2>&1' \
+  run_cmd 2 "" bash -c 'cd "$1" && node "$2" --file=components.json --from=html-v5 --to=html-v4-dark > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "invalid.txt"
 
   check_log_contains "invalid format explained" "$dir/invalid.txt" "Invalid format 'html-v5'"
@@ -837,7 +842,7 @@ test_diff_file_needs_formats() {
   # Without a format pair the default sweep compares the file against itself and reports that it
   # is identical, which reads as a successful comparison.
   # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
-  run_cmd 1 "notty" bash -c 'cd "$1" && node "$2" --file=c.json > "$3" 2>&1' \
+  run_cmd 2 "notty" bash -c 'cd "$1" && node "$2" --file=c.json > "$3" 2>&1' \
     _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
 
   check_log_contains "says what is missing" "$dir/output.txt" '\-\-from and \-\-to are required'
