@@ -397,6 +397,20 @@ describe('logging in', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(inWorkDir('credentials.json'), 'utf8')), { email, password });
   });
 
+  test('--no-save-credentials logs in without offering to save the credentials', async () => {
+    const { email, password } = site.state.account;
+
+    const run = await runDownloader({
+      extraArgs: ['--no-save-credentials'],
+      answers: { 'Email:': `${email}\r`, 'Password:': `${password}\r` }
+    });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.ok(!run.stdout.includes('Save credentials'), run.stdout);
+    assert.equal(fs.existsSync(inWorkDir('credentials.json')), false);
+    assertCompleteOutput(run.output);
+  });
+
   test('credentials that cannot be saved do not fail the run', async () => {
     fs.mkdirSync(inWorkDir('credentials.json'));
     const { email, password } = site.state.account;

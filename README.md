@@ -177,6 +177,9 @@ npx github:richardkmichael/tailwindplus-downloader#latest --output=./twp --overw
 npx github:richardkmichael/tailwindplus-downloader#latest --credentials ./my-credentials.json
 npx github:richardkmichael/tailwindplus-downloader#latest --session ./my-session.json
 
+# Never offer to save credentials entered at the prompt
+npx github:richardkmichael/tailwindplus-downloader#latest --no-save-credentials
+
 # Times to retry a page that fails to download (default 3)
 npx github:richardkmichael/tailwindplus-downloader#latest --retries 5
 
