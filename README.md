@@ -213,9 +213,9 @@ npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff 
 npx --package=github:richardkmichael/tailwindplus-downloader#latest -- twp-diff --help
 ```
 
-It prints each component that changed, was added or was removed, then a summary.  Changed code is
-written to `diffs/`, one file for each format.  `--verbose` also shows progress and what did not
-change.
+It prints each component that changed, was added or was removed, and each product or subcategory
+description that changed, then a summary.  Changed code is written to `diffs/`, one file for each
+format.  `--verbose` also shows progress and what did not change.
 
 ### Comparing formats
 

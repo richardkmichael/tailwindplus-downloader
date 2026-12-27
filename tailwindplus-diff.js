@@ -749,22 +749,86 @@ function countResults(results) {
 }
 
 /**
+ * List the product and subcategory descriptions that differ between two downloads
+ *
+ * @param {Object} oldDescriptions - `descriptions` of the old file
+ * @param {Object} newDescriptions - `descriptions` of the new file
+ * @returns {Object[]} Differences, each with the `name` and `field` of a description and its
+ *   `before` and `after` text; the side it is missing from is undefined
+ */
+function changedDescriptions(oldDescriptions, newDescriptions) {
+  const union = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])];
+  const changes = [];
+
+  for (const section of union(oldDescriptions, newDescriptions)) {
+    const oldSection = oldDescriptions[section] ?? {};
+    const newSection = newDescriptions[section] ?? {};
+
+    for (const name of union(oldSection, newSection)) {
+      const oldFields = oldSection[name] ?? {};
+      const newFields = newSection[name] ?? {};
+
+      for (const field of union(oldFields, newFields)) {
+        if (oldFields[field] !== newFields[field]) {
+          changes.push({ name, field, before: oldFields[field], after: newFields[field] });
+        }
+      }
+    }
+  }
+
+  return changes;
+}
+
+/**
+ * Compare the descriptions of two downloads, printing each difference.  They belong to no format, so
+ * a comparison of one format against another leaves them out.
+ *
+ * @returns {number|null} How many differ, or null when they were not compared
+ */
+function compareDescriptions(oldData, newData, options) {
+  if (options.from) {
+    return null;
+  }
+
+  if (!oldData.descriptions || !newData.descriptions) {
+    const missing = [[options.oldFile, oldData], [options.newFile, newData]].filter(([, data]) => !data.descriptions);
+    console.log(`\nDescriptions were not compared: none in ${missing.map(([file]) => file).join(' or ')}.`);
+    return null;
+  }
+
+  const changes = changedDescriptions(oldData.descriptions, newData.descriptions);
+  for (const { name, field, before, after } of changes) {
+    console.log(`${name.replaceAll('.', ' > ')} (${field})`);
+    if (before) {
+      console.log(`  - ${before}`);
+    }
+    if (after) {
+      console.log(`  + ${after}`);
+    }
+  }
+  return changes.length;
+}
+
+/**
  * Summarize a comparison
  *
  * @param {Object} totals - Numbers of components `compared` (present in both files), `changed`,
- *   `added` and `removed`, and of `diffs` written
+ *   `added` and `removed`, of `diffs` written, and of `descriptions` changed; the last is null when
+ *   they were not compared
  * @returns {string} Summary to print
  */
-function summarize({ compared, changed, added, removed, diffs }) {
-  if (compared + added + removed === 0) {
-    return 'Nothing was compared: no component carries a requested format.';
-  }
+function summarize({ compared, changed, added, removed, diffs, descriptions }) {
+  const lines = compared + added + removed === 0
+    ? ['Nothing was compared: no component carries a requested format.']
+    : [`${compared} ${compared === 1 ? 'component' : 'components'} compared: ${changed} changed, ${added} added, ${removed} removed.`];
 
-  const lines = [`${compared} ${compared === 1 ? 'component' : 'components'} compared: ${changed} changed, ${added} added, ${removed} removed.`];
+  if (descriptions !== null) {
+    lines.push(`Descriptions: ${descriptions} changed.`);
+  }
   if (diffs > 0) {
     lines.push(`Generated ${diffs} diff files in '${DIFF_DIR}/' directory.`);
   }
-  if (changed + added + removed === 0) {
+  if (compared > 0 && changed + added + removed + (descriptions ?? 0) === 0) {
     lines.push('TailwindPlus components are identical.');
   }
   return lines.join('\n');
@@ -899,7 +963,9 @@ async function main() {
   const diffs = await reportResults(results, options);
   reportSkipped(results.filter(({ status }) => status === 'skipped'), options);
 
-  console.log(`\n${summarize({ ...countResults(results), diffs })}`);
+  const descriptions = compareDescriptions(oldData, newData, options);
+
+  console.log(`\n${summarize({ ...countResults(results), diffs, descriptions })}`);
 }
 
 // Exported for unit tests.  These are the pure parts: no file reading, no subprocess, so they can
@@ -915,6 +981,7 @@ export {
   pairComponents,
   compareTrees,
   countResults,
+  changedDescriptions,
   summarize,
   collectModes,
   skipReason,

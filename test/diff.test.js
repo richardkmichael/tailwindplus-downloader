@@ -17,6 +17,7 @@ import {
   pairComponents,
   compareTrees,
   countResults,
+  changedDescriptions,
   summarize,
   collectModes,
   skipReason,
@@ -328,8 +329,28 @@ describe('compareTrees', () => {
   });
 });
 
+describe('changedDescriptions', () => {
+  const descriptions = (heroes) => ({ products: { Marketing: { description: 'Same' } }, subcategories: heroes });
+
+  test('reports a changed field, and nothing when all are the same', () => {
+    const before = descriptions({ 'Marketing.Sections.Heroes': { description: 'Old', introduction: 'Same' } });
+    const after = descriptions({ 'Marketing.Sections.Heroes': { description: 'New', introduction: 'Same' } });
+
+    assert.deepEqual(changedDescriptions(before, before), []);
+    assert.deepEqual(changedDescriptions(before, after),
+      [{ name: 'Marketing.Sections.Heroes', field: 'description', before: 'Old', after: 'New' }]);
+  });
+
+  test('reports descriptions on only one side', () => {
+    const one = descriptions({ 'A.B.C': { description: 'Text' } });
+    assert.deepEqual(changedDescriptions(one, descriptions({})), [{ name: 'A.B.C', field: 'description', before: 'Text', after: undefined }]);
+    assert.deepEqual(changedDescriptions({}, { products: { P: { description: 'Text' } } }),
+      [{ name: 'P', field: 'description', before: undefined, after: 'Text' }]);
+  });
+});
+
 describe('summarize', () => {
-  const none = { compared: 0, changed: 0, added: 0, removed: 0, diffs: 0 };
+  const none = { compared: 0, changed: 0, added: 0, removed: 0, diffs: 0, descriptions: null };
 
   test('says so when nothing differs', () => {
     assert.equal(summarize({ ...none, compared: 657 }),
@@ -337,9 +358,15 @@ describe('summarize', () => {
   });
 
   test('counts what differs, and never calls it identical', () => {
-    assert.equal(summarize({ compared: 1, changed: 1, added: 2, removed: 3, diffs: 18 }),
+    assert.equal(summarize({ compared: 1, changed: 1, added: 2, removed: 3, diffs: 18, descriptions: null }),
       '1 component compared: 1 changed, 2 added, 3 removed.\nGenerated 18 diff files in \'diffs/\' directory.');
     assert.doesNotMatch(summarize({ ...none, compared: 5, removed: 1 }), /identical/);
+  });
+
+  test('a changed description is a difference', () => {
+    assert.equal(summarize({ ...none, compared: 5, descriptions: 1 }),
+      '5 components compared: 0 changed, 0 added, 0 removed.\nDescriptions: 1 changed.');
+    assert.match(summarize({ ...none, compared: 5, descriptions: 0 }), /Descriptions: 0 changed\.\nTailwindPlus components are identical/);
   });
 
   test('a run that reached no component compared nothing', () => {

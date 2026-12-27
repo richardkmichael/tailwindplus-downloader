@@ -623,6 +623,31 @@ test_diff_component_counts() {
 # Comparing two formats out of one file is the case with no second download to fall back on, so it
 # is driven end to end here: one file, one marketing component whose light and dark snippets
 # differ, and one eCommerce component with no modes at all.
+test_diff_descriptions() {
+  local dir="$RUN_DIR/22-diff-descriptions"
+  mkdir -p "$dir"
+  local fail_before=$FAIL
+
+  local component='{"P":{"C":{"S":{"One":{"name":"One","snippets":[{"name":"html","version":4,"mode":"light","code":"<div></div>"}]}}}}}'
+  printf '{"tailwindplus":%s,"descriptions":{"products":{"P":{"description":"Before"}}}}\n' "$component" > "$dir/old.json"
+  printf '{"tailwindplus":%s,"descriptions":{"products":{"P":{"description":"After"}}}}\n' "$component" > "$dir/new.json"
+  printf '{"tailwindplus":%s}\n' "$component" > "$dir/none.json"
+
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=old.json --new-file=new.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "output.txt"
+  check_log_contains "changed description shown" "$dir/output.txt" '+ After'
+  check_log_contains "changed description counted" "$dir/output.txt" 'Descriptions: 1 changed'
+
+  # A download made before descriptions were captured has none, which is not a change.
+  # shellcheck disable=SC2016 # $1..$3 expand inside the bash -c subshell, not here.
+  run_cmd 0 "" bash -c 'cd "$1" && node "$2" --old-file=none.json --new-file=new.json > "$3" 2>&1' \
+    _ "$dir" "$ROOT_DIR/tailwindplus-diff.js" "none.txt"
+  check_log_contains "missing descriptions explained" "$dir/none.txt" 'Descriptions were not compared: none in none.json'
+
+  [[ "$FAIL" -eq "$fail_before" ]] && rm -rf "$dir"
+}
+
 test_diff_formats_within_one_file() {
   local dir="$RUN_DIR/19-diff-formats"
   mkdir -p "$dir"
@@ -756,6 +781,7 @@ TESTS=(
   "URL file with no URLs aborts|test_url_file_empty"
   "interrupt shuts down cleanly|test_interrupt_shuts_down"
   "diff: component counts reported|test_diff_component_counts"
+  "diff: descriptions compared|test_diff_descriptions"
   "diff: formats within one file|test_diff_formats_within_one_file"
   "options reach the run|test_options_reach_the_run"
   "diff: --file needs a format pair|test_diff_file_needs_formats"
