@@ -99,6 +99,40 @@ prompting, save credentials as a JSON file:
 echo '{"email": "your-email@example.com", "password": "your-password"}' > .tailwindplus-downloader-credentials.json
 ```
 
+Or set them in the environment, which is used before the file:
+
+| Variable                             | Meaning                                                          |
+| ------------------------------------ | ---------------------------------------------------------------- |
+| `TAILWINDPLUS_EMAIL`                 | Account email                                                    |
+| `TAILWINDPLUS_PASSWORD`              | Account password                                                 |
+| `TAILWINDPLUS_REMEMBER`              | `false` for a session that ends two hours after its last use     |
+| `TAILWINDPLUS_TOKEN_FROM_RESET_PAGE` | `true` to log in without loading the login page; see below       |
+
+### In a cloud environment
+
+Some cloud environments keep secrets outside the machine and have a proxy add them to requests, so a
+program there never holds the real password.  In a Claude Code cloud environment:
+
+1. Allow the domain `tailwindcss.com`.
+2. Add a network secret of type Body parameter for `tailwindcss.com`, with the path prefix
+   `/plus/login` and two parameters, `email` and `password`, holding the real values.
+3. Set these environment variables.  The proxy replaces the two placeholders in the login request.
+
+```bash
+TAILWINDPLUS_EMAIL=placeholder
+TAILWINDPLUS_PASSWORD=placeholder
+TAILWINDPLUS_REMEMBER=false
+TAILWINDPLUS_TOKEN_FROM_RESET_PAGE=true
+NODE_USE_ENV_PROXY=1
+```
+
+That proxy refuses to load the login page, because a GET has no body to put the secret in.  The login
+needs a token from a page of the site, so `TAILWINDPLUS_TOKEN_FROM_RESET_PAGE` reads it from the
+password reset page instead.  Nothing is submitted there, and no password is reset.
+`NODE_USE_ENV_PROXY` makes Node.js use the proxy.
+
+The session cookies do reach the machine, in the saved session file.
+
 ## Using with an agent
 
 ### MCP Server

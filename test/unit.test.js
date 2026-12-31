@@ -12,11 +12,43 @@ import {
   decodeHtmlEntities,
   parseDataPageFromHtml,
   isEcommerceUrl,
+  readLoginEnvironment,
   retryDecision,
   subcategoryOfRequiredFormat,
   sortSnippetsRecursively,
   Format
 } from '../tailwindplus-downloader.js';
+
+describe('readLoginEnvironment', () => {
+  const credentials = { TAILWINDPLUS_EMAIL: 'user@example.com', TAILWINDPLUS_PASSWORD: 'correct horse' };
+
+  test('an empty environment changes nothing about a login', () => {
+    assert.deepEqual(readLoginEnvironment({}), { credentials: null, remember: true, tokenFromResetPage: false });
+  });
+
+  test('reads the credentials and the switches', () => {
+    const env = { ...credentials, TAILWINDPLUS_REMEMBER: 'false', TAILWINDPLUS_TOKEN_FROM_RESET_PAGE: 'true' };
+    assert.deepEqual(readLoginEnvironment(env), {
+      credentials: { email: 'user@example.com', password: 'correct horse', source: 'environment' },
+      remember: false,
+      tokenFromResetPage: true
+    });
+  });
+
+  test('an empty variable counts as unset', () => {
+    const env = { TAILWINDPLUS_EMAIL: '', TAILWINDPLUS_PASSWORD: '', TAILWINDPLUS_REMEMBER: '' };
+    assert.deepEqual(readLoginEnvironment(env), readLoginEnvironment({}));
+  });
+
+  test('refuses one credential without the other, never repeating its value', () => {
+    assert.throws(() => readLoginEnvironment({ TAILWINDPLUS_PASSWORD: 'correct horse' }), error =>
+      error.message === 'TAILWINDPLUS_PASSWORD is set but TAILWINDPLUS_EMAIL is not');
+  });
+
+  test('refuses a switch that is neither true nor false', () => {
+    assert.throws(() => readLoginEnvironment({ TAILWINDPLUS_REMEMBER: 'no' }), /TAILWINDPLUS_REMEMBER must be true or false/);
+  });
+});
 
 describe('decodeHtmlEntities', () => {
   test('decodes named entities', () => {

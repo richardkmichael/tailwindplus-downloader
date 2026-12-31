@@ -22,6 +22,9 @@ ROOT_DIR="$SCRIPT_DIR/.."
 
 cd "$ROOT_DIR"
 
+# The tests choose how each run logs in.
+unset TAILWINDPLUS_EMAIL TAILWINDPLUS_PASSWORD TAILWINDPLUS_REMEMBER TAILWINDPLUS_TOKEN_FROM_RESET_PAGE
+
 FILTER=""
 for arg in "$@"; do
   if [[ "$arg" == --* ]]; then

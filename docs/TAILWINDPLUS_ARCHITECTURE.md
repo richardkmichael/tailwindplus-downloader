@@ -129,6 +129,15 @@ rejected, with the reason flashed into the session: the next load of the login p
 `/plus` when they are accepted, and sets a new session cookie, a `remember_web_<hash>` cookie
 lasting 400 days, and a new random-name cookie, deleting the old one with `Max-Age=0`.
 
+"Back" is the last page the session loaded, not always the login page: after loading
+`/plus/password/reset` instead, a rejected login is sent back there, and the reason appears in that
+page's `props.errors`.  That page serves a visitor the same cookies as the login page, `XSRF-TOKEN`
+included, and the login accepts its token.  The 302 that answers other `/plus` paths sets the session
+cookie but no `XSRF-TOKEN`.  Confirmed by posting an empty login.
+
+With `remember` false the site should set no `remember_web_<hash>` cookie, as Laravel does; this has
+not been confirmed against the live site.
+
 The page loads no CAPTCHA or bot challenge.  Confirmed by reading the login page and its script
 bundle, and by logging in with plain requests.
 
@@ -187,8 +196,8 @@ Modes are code variants, not display preferences:
 
 ## Session cookies
 
-A GET of any `/plus` page returns everything needed to make a format request, including the
-redirect an unauthenticated request receives:
+A GET of any `/plus` page returns everything needed to make a format request.  The redirect an
+unauthenticated request receives sets the session cookies, but no `XSRF-TOKEN`:
 
 | Cookie                   | Role                                                         |
 | ------------------------ | ------------------------------------------------------------ |
