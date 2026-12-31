@@ -135,8 +135,8 @@ page's `props.errors`.  That page serves a visitor the same cookies as the login
 included, and the login accepts its token.  The 302 that answers other `/plus` paths sets the session
 cookie but no `XSRF-TOKEN`.  Confirmed by posting an empty login.
 
-With `remember` false the site should set no `remember_web_<hash>` cookie, as Laravel does; this has
-not been confirmed against the live site.
+With `remember` false the site sets no `remember_web_<hash>` cookie, so the login lasts only as long as
+the session cookies.  Confirmed by logging in.
 
 The page loads no CAPTCHA or bot challenge.  Confirmed by reading the login page and its script
 bundle, and by logging in with plain requests.
