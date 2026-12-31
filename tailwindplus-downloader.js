@@ -56,7 +56,7 @@ const LogLevel = {
 };
 
 // Where credentials came from, worded for log messages.
-const CREDENTIAL_SOURCES = { file: 'credentials file', prompt: 'prompt' };
+const CREDENTIAL_SOURCES = { environment: 'environment', file: 'credentials file', prompt: 'prompt' };
 
 // Conventional exit code for a process ended by SIGINT: 128 + the signal number.
 const INTERRUPT_EXIT_CODE = 130;
@@ -1076,6 +1076,39 @@ function isLoginUrl(url) {
   return /\/login\/?$/.test(new URL(url).pathname);
 }
 
+/**
+ * Reads how to log in from the environment, for a run with nobody to prompt and nowhere to keep a
+ * credentials file.  An empty variable counts as unset.
+ *
+ * @param {Object} env - Environment variables
+ * @returns {{credentials: ({email: string, password: string, source: string}|null), remember: boolean,
+ *   tokenFromResetPage: boolean}} The credentials, when set; whether to ask the site to remember the
+ *   session; and whether to read the login's XSRF token from the password reset page
+ * @throws {DownloaderError} When only one credential is set, or a switch is neither true nor false
+ */
+function readLoginEnvironment(env) {
+  const { TAILWINDPLUS_EMAIL: email, TAILWINDPLUS_PASSWORD: password } = env;
+  if (Boolean(email) !== Boolean(password)) {
+    const [set, unset] = email ? ['EMAIL', 'PASSWORD'] : ['PASSWORD', 'EMAIL'];
+    throw new DownloaderError(`TAILWINDPLUS_${set} is set but TAILWINDPLUS_${unset} is not`);
+  }
+
+  const readSwitch = (name, whenUnset) => {
+    const value = env[name];
+    if (!value) return whenUnset;
+    if (value !== 'true' && value !== 'false') {
+      throw new DownloaderError(`${name} must be true or false`);
+    }
+    return value === 'true';
+  };
+
+  return {
+    credentials: email ? { email, password, source: CREDENTIAL_SOURCES.environment } : null,
+    remember: readSwitch('TAILWINDPLUS_REMEMBER', true),
+    tokenFromResetPage: readSwitch('TAILWINDPLUS_TOKEN_FROM_RESET_PAGE', false)
+  };
+}
+
 function createConfig() {
   // The override exists for the integration tests, which run the downloader against a local
   // stand-in for the site.
@@ -1096,6 +1129,7 @@ function createConfig() {
     urls: {
       base,
       login: `${base}/plus/login`,
+      passwordReset: `${base}/plus/password/reset`,
       plus: `${base}/plus`,
       discovery: `${base}/plus/ui-blocks`,
       eCommerce: `${base}/plus/ui-blocks/ecommerce`,
@@ -1202,6 +1236,9 @@ class TailwindPlusDownloader {
     this.client = null;
     this.credentials = this.options.credentials;
     this.session = this.options.session;
+
+    // Read when the run starts, so that a mistake in it ends the run with its message.
+    this.loginEnvironment = null;
 
     this.componentData = {};
     this.componentCount = 0;
@@ -1422,6 +1459,8 @@ class TailwindPlusDownloader {
    * @throws {DownloaderError} When login is needed and fails
    */
   async _initializeSession() {
+    this.loginEnvironment = readLoginEnvironment(process.env);
+
     const { cookies, skipped, problem } = readSessionFile(this.session);
     redactor.addCookies(cookies);
     if (problem) {
@@ -1562,9 +1601,14 @@ class TailwindPlusDownloader {
    * Submits the login form as the site's own page does, through a client with no session.
    *
    * The form posts the credentials with the XSRF token from the login page's cookies.  The site
-   * answers with a redirect either way: back to the login page when it rejects the credentials,
+   * answers with a redirect either way: back to the page loaded before when it rejects the credentials,
    * with the reason flashed into the session for the next page load, and anywhere else when it
    * accepts them.
+   *
+   * A proxy that puts the real credentials into the login request may refuse to pass on a GET of the
+   * same address, since a GET has no body to put them in.  The password reset page is the one other
+   * page that gives a visitor an XSRF token, so it can be loaded instead of the login page.  Nothing
+   * is submitted to it.
    *
    * @param {HttpClient} client - Client to log in; it holds the session afterwards
    * @param {{email: string, password: string}} credentials - Credentials to submit
@@ -1575,17 +1619,21 @@ class TailwindPlusDownloader {
    */
   async _submitLogin(client, { email, password }) {
     const loginUrl = CONFIG.urls.login;
+    const { remember, tokenFromResetPage } = this.loginEnvironment;
+    const [tokenPageName, tokenPageUrl] = tokenFromResetPage
+      ? ['Password reset page', CONFIG.urls.passwordReset]
+      : ['Login page', loginUrl];
 
-    // Loading the form first is what creates the session and the XSRF token the post needs.
-    const loginPage = await client.get(loginUrl);
-    this.logger.debug(`Login page: HTTP ${loginPage.status}`);
-    if (!loginPage.ok) {
-      throw new DownloaderError(`Login page returned HTTP ${loginPage.status}`);
+    // Loading a page first is what creates the session and the XSRF token the post needs.
+    const tokenPage = await client.get(tokenPageUrl);
+    this.logger.debug(`${tokenPageName}: HTTP ${tokenPage.status}`);
+    if (!tokenPage.ok) {
+      throw new DownloaderError(`${tokenPageName} returned HTTP ${tokenPage.status}`);
     }
 
     // Checks that nothing between loading the credentials and building the request has altered them.
     // They are redacted everywhere, so the log would not show it otherwise.
-    const body = JSON.stringify({ email, password, remember: true });
+    const body = JSON.stringify({ email, password, remember });
     this.logger.debug(`Login request: ${redactor.compareCredentials(JSON.parse(body))}`);
 
     const response = await client.send('POST', loginUrl, {
@@ -1611,14 +1659,26 @@ class TailwindPlusDownloader {
       throw new DownloaderError(`Login form returned HTTP ${response.status}`);
     }
 
-    if (!isLoginUrl(target)) {
+    // The site sends a rejected login back to the last page the session loaded.
+    if (!isLoginUrl(target) && target !== tokenPageUrl) {
       return null;
     }
 
-    // Rejected.  The reason is flashed into the session, so it appears on the next load of the form.
+    return this._readRejection(client, tokenPageUrl);
+  }
+
+  /**
+   * Reads why the site rejected a login.  The reason is flashed into the session, so it appears on
+   * the next page loaded.
+   *
+   * @param {HttpClient} client - Client whose login was rejected
+   * @param {string} pageUrl - Page to read it from
+   * @returns {Promise<string>} The reason, or why it could not be read
+   */
+  async _readRejection(client, pageUrl) {
     let errorsPage;
     try {
-      errorsPage = await client.get(loginUrl);
+      errorsPage = await client.get(pageUrl);
     } catch (error) {
       return `the reason could not be read (${error.message}).`;
     }
@@ -1632,17 +1692,24 @@ class TailwindPlusDownloader {
   }
 
   /**
-   * Obtains login credentials from file or user prompt
-   * First attempts to load from credentials file, falls back to interactive prompt
+   * Obtains login credentials from the environment, the credentials file or a user prompt, in that
+   * order
    *
    * @returns {Promise<{email: string, password: string, source: string}>} Credentials object with source indicator
    */
   async _obtainCredentials() {
+    const fromEnvironment = this.loginEnvironment.credentials;
+    if (fromEnvironment) {
+      redactor.addCredentials(fromEnvironment);
+      this.logger.debug('Credentials loaded from the environment');
+      return fromEnvironment;
+    }
+
     let credentials = this._tryLoadCredentials(this.credentials);
     if (!credentials) {
       if (!process.stdin.isTTY) {
         throw new DownloaderError(
-          `No credentials found. Provide a credentials file (${this.credentials}) or run interactively.`
+          `No credentials found. Provide a credentials file (${this.credentials}), set TAILWINDPLUS_EMAIL and TAILWINDPLUS_PASSWORD, or run interactively.`
         );
       }
       credentials = await this._promptCredentials();
@@ -2816,6 +2883,7 @@ export {
   restrictSessionFile,
   xsrfHeader,
   isLoginUrl,
+  readLoginEnvironment,
   decodeHtmlEntities,
   parseDataPageFromHtml,
   isEcommerceUrl,

@@ -176,6 +176,8 @@ export async function startFakeSite({
       // Includes characters that are URL-encoded in the cookie, as the live token's base64 is.
       xsrf: `${crypto.randomBytes(18).toString('base64')}==`,
       user: null,
+      // Where a rejected login is sent back to.
+      previousPath: '/plus/login',
       flashedErrors: {},
       // The live site also sets a cookie with a random 40-character name per session.
       extraCookie: crypto.randomBytes(20).toString('hex')
@@ -314,7 +316,7 @@ export async function startFakeSite({
 
     if (!accepted) {
       session.flashedErrors = { email: BAD_CREDENTIALS };
-      return respond(response, session, 302, { location: '/plus/login' });
+      return respond(response, session, 302, { location: session.previousPath });
     }
 
     if (state.acceptWithoutSession) {
@@ -379,9 +381,17 @@ export async function startFakeSite({
     if (session.user) {
       return respond(response, session, 302, { location: '/plus' });
     }
+    return respondWithForm(response, session, 'Login', '/plus/login');
+  }
+
+  /**
+   * Serves a form that needs no session, with the errors the last request left.
+   */
+  function respondWithForm(response, session, component, pathname) {
     const errors = session.flashedErrors;
     session.flashedErrors = {};
-    return respond(response, session, 200, { body: inertia('Login', session, { errors }) });
+    session.previousPath = pathname;
+    return respond(response, session, 200, { body: inertia(component, session, { errors }) });
   }
 
   /**
@@ -475,6 +485,9 @@ export async function startFakeSite({
 
     if (route === 'GET /plus/login') {
       return handleLoginPage(response, session);
+    }
+    if (route === 'GET /plus/password/reset') {
+      return respondWithForm(response, session, 'ForgotPassword', '/plus/password/reset');
     }
     if (route === 'POST /plus/login') {
       return await handleLoginForm(request, response, session);

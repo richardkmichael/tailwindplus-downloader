@@ -85,6 +85,18 @@ function writeSession(cookies) {
   fs.writeFileSync(inWorkDir('session.json'), JSON.stringify({ cookies: records, origins: [] }));
 }
 
+// Whoever runs the tests may have these set for their own downloads.
+const NO_LOGIN_ENVIRONMENT = {
+  TAILWINDPLUS_EMAIL: undefined,
+  TAILWINDPLUS_PASSWORD: undefined,
+  TAILWINDPLUS_REMEMBER: undefined,
+  TAILWINDPLUS_TOKEN_FROM_RESET_PAGE: undefined
+};
+
+function loginEnvironment(password = site.state.account.password) {
+  return { TAILWINDPLUS_EMAIL: site.state.account.email, TAILWINDPLUS_PASSWORD: password };
+}
+
 // Makes the downloader take its pipes for a terminal, so that it prompts and reads key presses.
 const TERMINAL_STUB = 'data:text/javascript,process.stdin.isTTY = process.stdout.isTTY = true;';
 
@@ -103,7 +115,7 @@ function newestInWorkDir(extension) {
  * It runs non-interactively unless `answers` is given, which maps the text of a prompt to the keys
  * to send when it appears.
  */
-function runDownloader({ session = inWorkDir('session.json'), credentials = inWorkDir('credentials.json'), baseUrl = site.url, workers = 3, output = 'output.json', dataHome = inWorkDir('data'), extraArgs = [], imports = [], answers = null, onSpawn = null } = {}) {
+function runDownloader({ session = inWorkDir('session.json'), credentials = inWorkDir('credentials.json'), baseUrl = site.url, workers = 3, output = 'output.json', dataHome = inWorkDir('data'), extraArgs = [], imports = [], env = {}, answers = null, onSpawn = null } = {}) {
   const args = [
     ...(answers ? ['--import', TERMINAL_STUB] : []),
     ...imports.flatMap(module => ['--import', module]),
@@ -121,7 +133,7 @@ function runDownloader({ session = inWorkDir('session.json'), credentials = inWo
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: workDir,
-      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl, XDG_DATA_HOME: dataHome, LOCALAPPDATA: dataHome },
+      env: { ...process.env, TAILWINDPLUS_BASE_URL: baseUrl, XDG_DATA_HOME: dataHome, LOCALAPPDATA: dataHome, ...NO_LOGIN_ENVIRONMENT, ...env },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     onSpawn?.(child);
@@ -186,6 +198,81 @@ function assertCompleteOutput(output) {
     'Ecommerce/Simple': FRAMEWORK_VERSIONS
   });
 }
+
+describe('logging in from the environment', () => {
+  test('credentials in the environment are used before a credentials file, and never logged', async () => {
+    writeCredentials('wrong password');
+
+    const run = await runDownloader({ env: loginEnvironment() });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.match(run.log, /password matches environment/);
+    assert.ok(!(run.log + run.stderr).includes(site.state.account.password));
+    assertCompleteOutput(run.output);
+  });
+
+  test('TAILWINDPLUS_REMEMBER=false logs in without a remember cookie', async () => {
+    const run = await runDownloader({ env: { ...loginEnvironment(), TAILWINDPLUS_REMEMBER: 'false' } });
+
+    assert.equal(run.exitCode, 0, run.log);
+    const saved = JSON.parse(fs.readFileSync(inWorkDir('session.json'), 'utf8'));
+    assert.ok(saved.cookies.some(cookie => cookie.name === 'tailwind_plus_session'));
+    assert.ok(!saved.cookies.some(cookie => cookie.name.startsWith('remember_web_')));
+  });
+
+  test('a login never loads the password reset page unless asked to', async () => {
+    const routes = [];
+    site.state.beforeRequest = route => { routes.push(route); };
+
+    const run = await runDownloader({ env: loginEnvironment() });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.ok(routes.includes('GET /plus/login'));
+    assert.ok(!routes.includes('GET /plus/password/reset'));
+  });
+
+  test('with the token from the reset page, a run logs in where the login page cannot be loaded', async () => {
+    // As the proxy of a cloud environment answers it.
+    site.state.loginPageStatus = 502;
+
+    const run = await runDownloader({ env: { ...loginEnvironment(), TAILWINDPLUS_TOKEN_FROM_RESET_PAGE: 'true' } });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 1);
+    assertCompleteOutput(run.output);
+  });
+
+  test('with the token from the reset page, a session that ends mid-run is replaced', async () => {
+    site.state.loginPageStatus = 502;
+    site.state.expireSessionsWhen = expireOnce(FEATURE_SECTIONS, 2);
+
+    const run = await runDownloader({ env: { ...loginEnvironment(), TAILWINDPLUS_TOKEN_FROM_RESET_PAGE: 'true' } });
+
+    assert.equal(run.exitCode, 0, run.log);
+    assert.equal(site.state.logins, 2);
+    assertCompleteOutput(run.output);
+  });
+
+  test('with the token from the reset page, bad credentials still fail naming the reason', async () => {
+    site.state.loginPageStatus = 502;
+
+    const run = await runDownloader({
+      env: { ...loginEnvironment('wrong password'), TAILWINDPLUS_TOKEN_FROM_RESET_PAGE: 'true' }
+    });
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /Login failed: These credentials do not match our records\./);
+    assert.equal(fs.existsSync(inWorkDir('session.json')), false);
+  });
+
+  test('a mistake in the environment fails the run before any request', async () => {
+    const run = await runDownloader({ env: { TAILWINDPLUS_EMAIL: 'user@example.com' } });
+
+    assert.equal(run.exitCode, 1);
+    assert.match(run.log, /TAILWINDPLUS_EMAIL is set but TAILWINDPLUS_PASSWORD is not/);
+    assert.equal(site.state.sessions.size, 0);
+  });
+});
 
 describe('logging in', () => {
   test('a run with credentials and no session logs in, saves the session and downloads every format', async () => {
