@@ -23,7 +23,7 @@
   },
   "dependencies": {
     "read": "^6.0.0",
-    "yargs": "^18.2.0"
+    "yargs": "^18.2.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
